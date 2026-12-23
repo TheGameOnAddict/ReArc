@@ -11,6 +11,33 @@ Keep using an existing installation of **Arc for Windows 1.137.1.2 (x64)** with 
 > [!WARNING]
 > Arc no longer receives security updates. ReArc cannot restore Arc Sync, Arc Max, or browser security updates. The patcher is an independent project and requires Arc to be installed separately.
 
+## 🤖 A note on AI and transparency
+
+ReArc was created entirely using AI, from the source code and interface design to the artwork and documentation. I directed the project, made the design decisions, tested its functionality, and guided its development.
+
+I understand and respect that some people prefer not to use AI-generated software, whether for ethical, security, or personal reasons. If that's a dealbreaker for you, I completely understand.
+
+I've made the source code publicly available so anyone can inspect it, build it themselves, or contribute improvements. Releases are also built publicly through [GitHub Actions](https://github.com/TheGameOnAddict/ReArc/actions/workflows/release.yml).
+
+I believe you deserve to know how the software you use was made, and the decision to use it should always be yours.
+
+## Setup preview
+
+![Shortcuts step with the ReArc taskbar icon, Start menu entry and optional Flow Launcher integration](docs/screenshots/shortcuts.png)
+
+<details>
+<summary>Compare first setup and repatching, then preview backups and review</summary>
+
+| First setup | Returning to ReArc |
+| --- | --- |
+| [![Import an Arc profile or start fresh](docs/screenshots/profile.png)](docs/screenshots/profile.png) | [![Keep the current ReArc profile or refresh from Arc](docs/screenshots/returning.png)](docs/screenshots/returning.png) |
+| **Backups and recovery** | **Final review** |
+| [![Settings snapshots, save location and cleanup options](docs/screenshots/backups.png)](docs/screenshots/backups.png) | [![Summary of choices before applying changes](docs/screenshots/review.png)](docs/screenshots/review.png) |
+
+These screenshots use sample data. Select an image to see it at full size.
+
+</details>
+
 ## Get started
 
 1. Download **ReArc-Patcher.exe** and close all Arc windows. No administrator access is required.
@@ -60,6 +87,17 @@ On Windows x64, close any open patcher window and run the following from the rep
 The script uses the built-in .NET Framework compiler and writes `ReArc Patcher.exe` and `SHA256.txt`. GitHub Actions builds the release download separately from tagged source, so its checksum can differ from the repository copy.
 
 See the [developer handoff](HANDOFF.md) for runtime behavior, command-line switches, and verification notes.
+
+## Acknowledgements
+
+Special thanks to the following community projects for their research and efforts to keep Arc alive.
+
+- [**ciankellyy/keep-arc-alive**](https://github.com/ciankellyy/keep-arc-alive) and [**vegetablechicken233/arc-forever**](https://github.com/vegetablechicken233/arc-forever) for documenting Arc's feature flag overrides and shutdown-related flags.
+- [**feuerdraws/Arc-Preservation-Patch**](https://github.com/feuerdraws/Arc-Preservation-Patch) for its independent preservation efforts targeting Arc for Windows.
+
+ReArc's launcher, local-session implementation, profile isolation and migration were developed independently. No source code or binaries were copied from these projects.
+
+Thank you to everyone working to preserve a browser so many of us love. 💜
 
 ## License
 
