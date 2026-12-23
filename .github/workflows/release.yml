@@ -55,4 +55,4 @@ jobs:
 
           The executable is unsigned and Windows may show a SmartScreen warning. Compare its SHA-256 with the attached SHA256.txt. Arc is unmaintained. ReArc does not restore cloud services or supply browser security updates.
           '@
-          gh release create "$env:RELEASE_TAG" dist/ReArc-Patcher.exe dist/SHA256.txt --verify-tag --title "ReArc Patcher $env:RELEASE_TAG" --notes "$notes"
+          gh release create "$env:RELEASE_TAG" dist/ReArc-Patcher.exe dist/SHA256.txt LICENSE --verify-tag --title "ReArc Patcher $env:RELEASE_TAG" --notes "$notes"

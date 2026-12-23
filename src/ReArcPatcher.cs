@@ -1,3 +1,7 @@
+// ReArc Patcher - Copyright (C) 2026 TheGameOnAddict
+// SPDX-License-Identifier: GPL-3.0-only
+// Distributed without warranty. See LICENSE for the full terms.
+
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
