@@ -8,9 +8,11 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
@@ -37,6 +39,7 @@ namespace ReArc
         public bool CreateStartMenuShortcut = true;
         public bool Backup = true;
         public bool ConfigureFlowLauncher = false;
+        public bool UseReArcIcon = true;
         public string ArcExe = "";
         public string ArcVersion = "";
         public string ArcDataDirectory = "";
@@ -53,6 +56,7 @@ namespace ReArc
         public int FilesCopied;
         public long BytesCopied;
         public string ShortcutSummary = "";
+        public readonly List<string> UpdatedPins = new List<string>();
     }
 
     internal sealed class ShortcutEntry
@@ -219,7 +223,12 @@ namespace ReArc
             return result;
         }
 
-        public static void Write(string profileName, string startUrl, string arcExe, string arcVersion)
+        public static bool UseReArcIcon(Dictionary<string, string> state)
+        {
+            return !string.Equals(Get(state, "useReArcIcon", "true"), "false", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static void Write(string profileName, string startUrl, string arcExe, string arcVersion, bool useReArcIcon)
         {
             Directory.CreateDirectory(Paths.InstallDirectory);
             File.WriteAllLines(Paths.StatePath, new string[]
@@ -228,7 +237,8 @@ namespace ReArc
                 "profile=" + profileName,
                 "startUrl=" + startUrl,
                 "arcExe=" + arcExe,
-                "arcVersion=" + arcVersion
+                "arcVersion=" + arcVersion,
+                "useReArcIcon=" + (useReArcIcon ? "true" : "false")
             }, TextUtil.Utf8NoBom);
         }
 
@@ -400,6 +410,7 @@ namespace ReArc
             {
                 File.Copy(ownExe, Paths.RuntimePath, true);
             }
+            if (options.UseReArcIcon) TaskbarIdentity.InstallIcon();
 
             PatchResult result = new PatchResult
             {
@@ -499,7 +510,7 @@ namespace ReArc
 
             report(96, "Writing the ReArc launch settings...");
             string profileName = Path.GetFileName(result.ProfileDirectory.TrimEnd('\\', '/'));
-            StateStore.Write(profileName, options.StartUrl, arc.ExePath, arc.Version);
+            StateStore.Write(profileName, options.StartUrl, arc.ExePath, arc.Version, options.UseReArcIcon);
 
             report(100, "Arc data is ready.");
             return result;
@@ -684,10 +695,43 @@ namespace ReArc
             string backupDir = null;
             string timestamp = TextUtil.Timestamp();
 
+            // A new taskbar pin can be a renamed copy of a Start menu link.
+            // Discover these by target, without replacing the original Undo records.
+            Dictionary<string, ShortcutEntry> manifest = LoadShortcutManifest();
+            List<ArcShortcutInfo> shortcuts = new List<ArcShortcutInfo>();
+            int already = 0;
+            report(0, "Looking for existing Arc shortcuts...");
+            foreach (ArcShortcutInfo link in FindArcShortcuts())
+            {
+                if (!SamePath(link.TargetPath, result.RuntimePath))
+                {
+                    if (options.TakeShortcuts) shortcuts.Add(link);
+                    continue;
+                }
+
+                try
+                {
+                    string arguments = link.Arguments;
+                    ShortcutEntry entry;
+                    if (arguments == "--run" && manifest.TryGetValue(link.Path, out entry) &&
+                        !entry.IsNew && File.Exists(entry.BackupPath))
+                    {
+                        string originalTarget, originalArgs;
+                        ReadShortcut(entry.BackupPath, out originalTarget, out originalArgs);
+                        arguments = RuntimeArguments(originalArgs);
+                    }
+                    RetargetShortcut(link.Path, arguments, options);
+                    if (SamePath(Path.GetDirectoryName(link.Path), TaskbarFolder)) result.UpdatedPins.Add(link.Path);
+                    already++;
+                }
+                catch (Exception ex)
+                {
+                    failures.Add(Path.GetFileName(link.Path) + ": " + ex.Message);
+                }
+            }
+
             if (options.TakeShortcuts)
             {
-                report(0, "Looking for existing Arc shortcuts...");
-                List<ArcShortcutInfo> shortcuts = FindArcShortcuts();
                 found = shortcuts.Count;
                 if (found > 0)
                 {
@@ -703,7 +747,8 @@ namespace ReArc
                                 backupDir, index.ToString("00") + "_" + Path.GetFileName(shortcut.Path));
                             File.Copy(shortcut.Path, backupPath, true);
                             RecordShortcut(shortcut.Path, backupPath, false);
-                            RetargetShortcut(shortcut.Path, result.RuntimePath, result.InstallDirectory);
+                            RetargetShortcut(shortcut.Path, RuntimeArguments(shortcut.Arguments), options);
+                            if (SamePath(Path.GetDirectoryName(shortcut.Path), TaskbarFolder)) result.UpdatedPins.Add(shortcut.Path);
                             modified++;
                             report(50, "Updated Arc shortcut: " + Path.GetFileNameWithoutExtension(shortcut.Path));
                         }
@@ -723,8 +768,18 @@ namespace ReArc
                         Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs");
                     Directory.CreateDirectory(programs);
                     string newShortcut = Path.Combine(programs, "Arc (ReArc).lnk");
-                    RetargetShortcut(newShortcut, result.RuntimePath, result.InstallDirectory);
-                    RecordShortcut(newShortcut, null, true);
+                    if (!File.Exists(newShortcut))
+                    {
+                        RetargetShortcut(newShortcut, "--run", options);
+                        RecordShortcut(newShortcut, null, true);
+                    }
+                    else
+                    {
+                        string target, arguments;
+                        ReadShortcut(newShortcut, out target, out arguments);
+                        if (!SamePath(target, result.RuntimePath))
+                            throw new IOException("A different shortcut already exists at " + newShortcut);
+                    }
                     created++;
                     report(85, "Created Start Menu shortcut: Arc (ReArc)");
                 }
@@ -743,7 +798,6 @@ namespace ReArc
                 }
                 else if (found == 0)
                 {
-                    int already = CountReArcShortcuts(result.RuntimePath);
                     if (already > 0)
                     {
                         summary.AppendFormat(
@@ -761,7 +815,7 @@ namespace ReArc
             }
             else
             {
-                summary.Append("Existing Arc shortcuts were left unchanged.");
+                summary.Append("No additional Arc shortcuts were redirected.");
             }
 
             if (created > 0)
@@ -781,31 +835,28 @@ namespace ReArc
             return summary.ToString();
         }
 
-        private static int CountReArcShortcuts(string runtimePath)
+        private static readonly string TaskbarFolder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+
+        public static async Task RefreshPins(PatchResult result)
         {
-            int count = 0;
-            foreach (string root in ShortcutRoots())
+            if (result.UpdatedPins.Count == 0) return;
+            // Explorer can still have the previous group's icon cached during the
+            // initial update. Re-read the final link after the shell has settled.
+            await Task.Delay(1500);
+            foreach (string path in result.UpdatedPins)
             {
-                string[] files;
-                try { files = Directory.GetFiles(root, "*.lnk", SearchOption.AllDirectories); }
-                catch { continue; }
-                foreach (string file in files)
+                if (!File.Exists(path)) continue;
+                try
                 {
-                    try
-                    {
-                        string target;
-                        string args;
-                        ReadShortcut(file, out target, out args);
-                        if (string.Equals(target, runtimePath, StringComparison.OrdinalIgnoreCase) &&
-                            (args ?? "").IndexOf("--run", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            count++;
-                        }
-                    }
-                    catch { }
+                    dynamic shell = NewShell();
+                    dynamic link = shell.CreateShortcut(path);
+                    if (SamePath((string)link.TargetPath, result.RuntimePath))
+                        TaskbarIdentity.NotifyLinkChanged(path, (string)link.IconLocation);
                 }
+                catch (COMException ex) { Debug.WriteLine(ex.Message); }
             }
-            return count;
         }
 
         private static List<string> ShortcutRoots()
@@ -813,9 +864,7 @@ namespace ReArc
             List<string> roots = new List<string>();
             roots.Add(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
             roots.Add(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu));
-            roots.Add(Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"));
+            roots.Add(TaskbarFolder);
             return roots.Where(delegate(string s) { return !string.IsNullOrEmpty(s) && Directory.Exists(s); })
                         .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         }
@@ -836,7 +885,9 @@ namespace ReArc
                         string target;
                         string args;
                         ReadShortcut(file, out target, out args);
-                        if (IsArcShortcut(file, target, args))
+                        bool managed = SamePath(target, Paths.RuntimePath) &&
+                            Regex.IsMatch(args ?? "", @"^--run(?:\s|$)", RegexOptions.IgnoreCase);
+                        if (managed || IsArcShortcut(file, target, args))
                         {
                             result.Add(new ArcShortcutInfo { Path = file, TargetPath = target, Arguments = args });
                         }
@@ -888,17 +939,76 @@ namespace ReArc
             args = Convert.ToString(shortcut.Arguments);
         }
 
-        private static void RetargetShortcut(string path, string runtimePath, string runtimeDirectory)
+        private static string RuntimeArguments(string original)
         {
-            dynamic shell = NewShell();
-            dynamic shortcut = shell.CreateShortcut(path);
-            shortcut.TargetPath = runtimePath;
-            shortcut.Arguments = "--run";
-            shortcut.WorkingDirectory = runtimeDirectory;
-            shortcut.IconLocation = runtimePath + ",0";
-            shortcut.Description = "Launch Arc with ReArc";
-            shortcut.WindowStyle = 1;
-            shortcut.Save();
+            Match match = Regex.Match(original ?? "",
+                @"(?:^|\s)""?--(?:remote-debugging-port|debug-port)=(\d{1,5})""?(?=\s|$)", RegexOptions.IgnoreCase);
+            int port;
+            if (match.Success && int.TryParse(match.Groups[1].Value, out port) && port > 0 && port <= 65535)
+                return "--run --debug-port=" + port.ToString(CultureInfo.InvariantCulture);
+            return "--run";
+        }
+
+        private static void RetargetShortcut(string path, string arguments, PatchOptions options)
+        {
+            // PropertyStore.Commit can rename the old file to ~RF*.TMP. Explorer tracks
+            // that rename for live pins. Do all shell saves outside the watched folder.
+            string staged = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".lnk");
+            try
+            {
+                if (File.Exists(path)) File.Copy(path, staged);
+                dynamic shell = NewShell();
+                dynamic shortcut = shell.CreateShortcut(staged);
+                shortcut.TargetPath = Paths.RuntimePath;
+                shortcut.Arguments = arguments;
+                shortcut.WorkingDirectory = Paths.InstallDirectory;
+                shortcut.IconLocation = TaskbarIdentity.IconLocation(options);
+                shortcut.Description = "Launch Arc with ReArc";
+                shortcut.WindowStyle = 1;
+                shortcut.Save();
+                TaskbarIdentity.UpdateShortcut(staged, options.UseReArcIcon);
+                WriteLinkInPlace(path, File.ReadAllBytes(staged));
+                TaskbarIdentity.NotifyLinkChanged(path, TaskbarIdentity.IconLocation(options));
+            }
+            finally { File.Delete(staged); }
+        }
+
+        private static void WriteLinkInPlace(string path, byte[] bytes)
+        {
+            if (!File.Exists(path))
+            {
+                using (FileStream file = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+                    file.Write(bytes, 0, bytes.Length);
+            }
+            else
+            {
+                using (FileStream file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    byte[] original = new byte[file.Length];
+                    int read = 0;
+                    while (read < original.Length)
+                    {
+                        int count = file.Read(original, read, original.Length - read);
+                        if (count == 0) throw new EndOfStreamException();
+                        read += count;
+                    }
+                    if (original.SequenceEqual(bytes)) return;
+                    try
+                    {
+                        file.Position = 0;
+                        file.Write(bytes, 0, bytes.Length);
+                        file.SetLength(bytes.Length);
+                        file.Flush(true);
+                    }
+                    catch
+                    {
+                        file.Position = 0;
+                        file.Write(original, 0, original.Length);
+                        file.SetLength(original.Length);
+                        throw;
+                    }
+                }
+            }
         }
 
         private static Dictionary<string, ShortcutEntry> LoadShortcutManifest()
@@ -1023,6 +1133,218 @@ namespace ReArc
         }
     }
 
+    internal static class TaskbarIdentity
+    {
+        private const string AppId = "TheGameOnAddict.ReArc.Browser";
+        private static readonly Guid AppModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+        private const uint RelaunchCommand = 2, RelaunchIcon = 3, RelaunchName = 4, ApplicationId = 5;
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct PropertyKey
+        {
+            public Guid Format;
+            public uint Id;
+        }
+
+        // The project targets x64. Only VT_EMPTY and VT_LPWSTR are written.
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        private struct PropertyValue
+        {
+            [FieldOffset(0)] public ushort Type;
+            [FieldOffset(8)] public IntPtr Text;
+        }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore
+        {
+            void GetCount(out uint count);
+            void GetAt(uint index, out PropertyKey key);
+            void GetValue(ref PropertyKey key, out PropertyValue value);
+            void SetValue(ref PropertyKey key, ref PropertyValue value);
+            void Commit();
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, PreserveSig = false)]
+        private static extern void SHGetPropertyStoreFromParsingName(string path, IntPtr context,
+            uint flags, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+
+        [DllImport("shell32.dll", PreserveSig = false)]
+        private static extern void SHGetPropertyStoreForWindow(IntPtr window, ref Guid iid,
+            [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+
+        private static void Set(IPropertyStore store, uint id, string text)
+        {
+            PropertyKey key = new PropertyKey { Format = AppModel, Id = id };
+            PropertyValue value = new PropertyValue();
+            if (text != null)
+            {
+                value.Type = (ushort)VarEnum.VT_LPWSTR;
+                value.Text = Marshal.StringToCoTaskMemUni(text);
+            }
+            try { store.SetValue(ref key, ref value); }
+            finally { Marshal.FreeCoTaskMem(value.Text); }
+        }
+
+        // Arc 1.137.1.2 uses its package identity when the window has no override.
+        private const string ArcAppId = "TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc";
+
+        // Explorer caches icons by resource path. Give each artwork revision its
+        // own path, shared by the pin, the Start menu and the window relaunch data.
+        private static readonly string IconPath = Path.Combine(Paths.InstallDirectory, "ReArc-Orbit-v4.ico");
+
+        public static void InstallIcon()
+        {
+            using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("ReArc.ico"))
+            using (MemoryStream buffer = new MemoryStream())
+            {
+                resource.CopyTo(buffer);
+                byte[] bytes = buffer.ToArray();
+                if (File.Exists(IconPath) && File.ReadAllBytes(IconPath).SequenceEqual(bytes)) return;
+                string temp = IconPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllBytes(temp, bytes);
+                    if (File.Exists(IconPath)) File.Replace(temp, IconPath, null);
+                    else File.Move(temp, IconPath);
+                }
+                finally { File.Delete(temp); }
+            }
+        }
+
+        private static string ReArcIcon
+        {
+            get { return (File.Exists(IconPath) ? IconPath : Paths.RuntimePath) + ",0"; }
+        }
+
+        public static string IconLocation(PatchOptions options)
+        {
+            if (options.UseReArcIcon) return ReArcIcon;
+            string folder = Path.GetDirectoryName(options.ArcExe);
+            string icon = Path.Combine(folder, "ARC_SoftwareUpdaterClient.bundle", "TaskSwitcher_Arc.ico");
+            if (!File.Exists(icon)) icon = Path.Combine(folder, "assets", "DesktopShortcut.ico");
+            return (File.Exists(icon) ? icon : options.ArcExe) + ",0";
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern void SHChangeNotify(int change, uint flags, string path, IntPtr unused);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct ShellFileInfo
+        {
+            public IntPtr Icon;
+            public int IconIndex;
+            public uint Attributes;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string DisplayName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string TypeName;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SHGetFileInfo(string path, uint attributes, out ShellFileInfo info, uint size, uint flags);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern void SHUpdateImage(string path, int index, uint flags, int imageIndex);
+
+        public static void NotifyLinkChanged(string path, string iconLocation)
+        {
+            const int updateItem = 0x2000;
+            const uint pathW = 5, flush = 0x1000;
+            const uint systemIconIndex = 0x4000;
+            SHChangeNotify(updateItem, pathW | flush, path, IntPtr.Zero);
+            int separator = string.IsNullOrEmpty(iconLocation) ? -1 : iconLocation.LastIndexOf(',');
+            if (separator <= 0) return;
+            string iconFile = iconLocation.Substring(0, separator);
+            ShellFileInfo info;
+            // Refresh only this resource's image slot, never the old Arc icon's slot.
+            if (SHGetFileInfo(iconFile, 0, out info, (uint)Marshal.SizeOf(typeof(ShellFileInfo)), systemIconIndex) != IntPtr.Zero)
+                SHUpdateImage(iconFile, 0, 0, info.IconIndex);
+            SHChangeNotify(updateItem, pathW | flush, path, IntPtr.Zero);
+        }
+
+        public static void UpdateShortcut(string path, bool enabled)
+        {
+            Guid iid = typeof(IPropertyStore).GUID;
+            IPropertyStore store;
+            const uint readWrite = 2;
+            SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, readWrite, ref iid, out store);
+            try
+            {
+                Set(store, ApplicationId, enabled ? AppId : ArcAppId);
+                store.Commit();
+            }
+            finally { Marshal.ReleaseComObject(store); }
+        }
+
+        private static void SetWindowIdentity(IntPtr window, int debugPort)
+        {
+            Guid iid = typeof(IPropertyStore).GUID;
+            IPropertyStore store;
+            SHGetPropertyStoreForWindow(window, ref iid, out store);
+            try
+            {
+                // Windows evaluates relaunch properties when the group ID changes.
+                string command = "\"" + Paths.RuntimePath + "\" --run";
+                if (debugPort > 0) command += " --debug-port=" + debugPort.ToString(CultureInfo.InvariantCulture);
+                Set(store, RelaunchCommand, command);
+                Set(store, RelaunchName, "ReArc");
+                Set(store, RelaunchIcon, ReArcIcon);
+                Set(store, ApplicationId, AppId);
+            }
+            finally { Marshal.ReleaseComObject(store); }
+        }
+
+        private delegate bool WindowCallback(IntPtr window, IntPtr data);
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(WindowCallback callback, IntPtr data);
+        [DllImport("user32.dll", EntryPoint = "GetWindowThreadProcessId")]
+        private static extern uint WindowOwner(IntPtr window, out uint processId);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr window, uint command);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr kind,
+            IntPtr icon, uint flags, uint timeout, out IntPtr result);
+
+        public static void Follow(Process browser, int debugPort)
+        {
+            // A URL forwarded to an existing browser usually exits immediately.
+            // Never search by name or change windows belonging to other Arc sessions.
+            if (browser == null || browser.WaitForExit(150)) return;
+            uint pid = (uint)browser.Id;
+            HashSet<IntPtr> known = new HashSet<IntPtr>();
+            using (Icon icon = Icon.ExtractAssociatedIcon(Paths.RuntimePath))
+            {
+                if (icon == null) return;
+                do
+                {
+                    HashSet<IntPtr> visible = new HashSet<IntPtr>();
+                    EnumWindows(delegate(IntPtr window, IntPtr unused)
+                    {
+                        uint owner;
+                        WindowOwner(window, out owner);
+                        const uint getOwner = 4;
+                        if (owner == pid && IsWindowVisible(window) && GetWindow(window, getOwner) == IntPtr.Zero)
+                            visible.Add(window);
+                        return true;
+                    }, IntPtr.Zero);
+
+                    known.IntersectWith(visible);
+                    foreach (IntPtr window in visible)
+                    {
+                        uint owner;
+                        WindowOwner(window, out owner);
+                        if (owner != pid || browser.HasExited || !known.Add(window)) continue;
+                        try { SetWindowIdentity(window, debugPort); }
+                        catch (COMException) { /* Some packaged windows reject shell properties. */ }
+                        const uint setIcon = 0x80, abortIfHung = 2;
+                        IntPtr ignored;
+                        SendMessageTimeout(window, setIcon, new IntPtr(1), icon.Handle, abortIfHung, 200, out ignored);
+                    }
+                } while (!browser.WaitForExit(known.Count == 0 ? 400 : 1500));
+            }
+        }
+    }
+
     internal static class RuntimeLauncher
     {
         public static bool HasHttpUrl(string[] args)
@@ -1143,7 +1465,14 @@ namespace ReArc
                     WorkingDirectory = profile,
                     UseShellExecute = false
                 };
-                Process.Start(psi);
+                using (Process browser = Process.Start(psi))
+                {
+                    if (StateStore.UseReArcIcon(state))
+                    {
+                        try { TaskbarIdentity.Follow(browser, debugPort); }
+                        catch (Exception ex) { Debug.WriteLine(ex.Message); }
+                    }
+                }
                 return 0;
             }
             catch (Exception ex)
@@ -1387,6 +1716,7 @@ namespace ReArc
                     CreateStartMenuShortcut = HasFlag(args, "--start-menu"),
                     Backup = HasFlag(args, "--backup"),
                     ConfigureFlowLauncher = HasFlag(args, "--flow-launcher"),
+                    UseReArcIcon = StateStore.UseReArcIcon(StateStore.Read()),
                     ArcExe = arc.ExePath,
                     ArcVersion = arc.Version,
                     ArcDataDirectory = arc.DataDirectory
@@ -1400,6 +1730,7 @@ namespace ReArc
 
                 PatchResult result = PatchEngine.ApplyFiles(options, delegate(int p, string m) { });
                 string summary = PatchEngine.ApplyShortcuts(options, result, delegate(int p, string m) { });
+                PatchEngine.RefreshPins(result).GetAwaiter().GetResult();
                 if (options.ConfigureFlowLauncher)
                 {
                     summary += " " + FlowLauncherIntegration.Apply(
@@ -1457,20 +1788,21 @@ namespace ReArc
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            BackColor = Color.FromArgb(245, 246, 250);
+            BackColor = Color.FromArgb(23, 22, 32);
+            ForeColor = Color.White;
             Font = new Font("Segoe UI", 9F);
 
             Label title = new Label();
             title.Text = "Backups and recovery";
             title.Font = new Font("Segoe UI", 17F, FontStyle.Bold);
-            title.ForeColor = Color.FromArgb(32, 30, 60);
+            title.ForeColor = Color.White;
             title.AutoSize = true;
             title.Location = new Point(22, 16);
             Controls.Add(title);
 
             Label intro = new Label();
-            intro.Text = "These are small settings snapshots, not the 2 GB ReArc profile copy. Choose where future backups go, restore a snapshot, or delete old ones.";
-            intro.ForeColor = Color.FromArgb(80, 84, 104);
+            intro.Text = "Review snapshot sizes, restore settings or delete old snapshots to free space. Your ReArc profile is stored separately.";
+            intro.ForeColor = Color.FromArgb(193, 189, 210);
             intro.AutoSize = true;
             intro.Location = new Point(24, 52);
             Controls.Add(intro);
@@ -1482,6 +1814,8 @@ namespace ReArc
             Controls.Add(pathLabel);
 
             pathBox = new TextBox();
+            pathBox.BackColor = Color.FromArgb(35, 34, 46);
+            pathBox.ForeColor = Color.White;
             pathBox.Location = new Point(126, 84);
             pathBox.Size = new Size(558, 26);
             Controls.Add(pathBox);
@@ -1508,11 +1842,13 @@ namespace ReArc
 
             summaryLabel = new Label();
             summaryLabel.AutoSize = true;
-            summaryLabel.ForeColor = Color.FromArgb(80, 84, 104);
+            summaryLabel.ForeColor = Color.FromArgb(193, 189, 210);
             summaryLabel.Location = new Point(24, 164);
             Controls.Add(summaryLabel);
 
             backupList = new ListView();
+            backupList.BackColor = Color.FromArgb(35, 34, 46);
+            backupList.ForeColor = Color.White;
             backupList.Location = new Point(24, 188);
             backupList.Size = new Size(790, 280);
             backupList.View = View.Details;
@@ -1527,9 +1863,9 @@ namespace ReArc
             Controls.Add(backupList);
 
             Label note = new Label();
-            note.Text = "Restore is automatic for Flow Launcher and Arc settings snapshots. Shortcut backups are restored by 'Undo shortcut changes' on the main window.\r\n" +
+            note.Text = "Use Restore selected for Arc or Flow Launcher settings. For shortcuts, choose Tools → Undo shortcut changes.\r\n" +
                         "Deleting a 'Shortcuts-' backup can make that Undo unavailable. Changing the location affects future backups only.";
-            note.ForeColor = Color.FromArgb(105, 75, 25);
+            note.ForeColor = Color.FromArgb(255, 209, 153);
             note.Location = new Point(24, 476);
             note.Size = new Size(792, 42);
             Controls.Add(note);
@@ -1551,16 +1887,16 @@ namespace ReArc
 
         private Button MakeButton(string text, Point location, Size size, bool primary)
         {
-            Button button = new Button();
+            Button button = new RoundedButton();
             button.Text = text;
             button.Location = location;
             button.Size = size;
             button.FlatStyle = FlatStyle.Flat;
             button.FlatAppearance.BorderSize = primary ? 0 : 1;
-            button.FlatAppearance.BorderColor = Color.FromArgb(207, 195, 230);
+            button.FlatAppearance.BorderColor = Color.FromArgb(66, 61, 84);
             button.Cursor = Cursors.Hand;
-            button.BackColor = primary ? Color.FromArgb(105, 45, 210) : Color.White;
-            button.ForeColor = primary ? Color.White : Color.FromArgb(45, 50, 72);
+            button.BackColor = primary ? Color.FromArgb(119, 72, 232) : Color.FromArgb(39, 37, 52);
+            button.ForeColor = Color.White;
             button.Font = new Font("Segoe UI", 9F, primary ? FontStyle.Bold : FontStyle.Regular);
             button.UseVisualStyleBackColor = false;
             return button;
@@ -1862,6 +2198,110 @@ namespace ReArc
         }
     }
 
+    internal static class RoundedUI
+    {
+        public static GraphicsPath Shape(RectangleF bounds, float radius)
+        {
+            float d = Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height));
+            GraphicsPath path = new GraphicsPath();
+            path.AddArc(bounds.Left, bounds.Top, d, d, 180, 90);
+            path.AddArc(bounds.Right - d, bounds.Top, d, d, 270, 90);
+            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+            path.AddArc(bounds.Left, bounds.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        public static void Surface(Control control, Graphics g, Color fill, Color border, float radius)
+        {
+            float scale = g.DpiX / 96F;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(control.Parent.BackColor);
+            RectangleF bounds = new RectangleF(scale, scale, control.Width - 2 * scale, control.Height - 2 * scale);
+            using (GraphicsPath path = Shape(bounds, radius * scale))
+            using (Brush brush = new SolidBrush(fill))
+            using (Pen pen = new Pen(border, scale))
+            {
+                g.FillPath(brush, path);
+                g.DrawPath(pen, path);
+            }
+        }
+
+        public static void DrawSwitch(ButtonBase row, Graphics g, bool selected)
+        {
+            float scale = g.DpiX / 96F;
+            float height = 22 * scale;
+            float width = 40 * scale;
+            float left = row.Width - width - 4 * scale;
+            float top = (row.Height - height) / 2;
+            Color fill = selected ? Color.FromArgb(47, 38, 72) : Color.FromArgb(35, 34, 46);
+            Color edge = selected ? Color.FromArgb(121, 90, 190) : Color.FromArgb(49, 48, 62);
+            Surface(row, g, fill, edge, 16);
+            left -= 16 * scale;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Color track = selected ? Color.FromArgb(145, 95, 255) : Color.FromArgb(85, 84, 103);
+            if (!row.Enabled) track = ControlPaint.Light(track);
+            using (GraphicsPath path = Shape(new RectangleF(left, top, width, height), height / 2))
+            using (Brush brush = new SolidBrush(track))
+                g.FillPath(brush, path);
+            float inset = 2 * scale;
+            float x = selected ? left + width - height : left;
+            g.FillEllipse(Brushes.White, x + inset, top + inset, height - 2 * inset, height - 2 * inset);
+            int insetX = (int)(18 * scale);
+            int textLeft = insetX;
+            if (row.Image != null)
+            {
+                int size = (int)(32 * scale);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(row.Image, insetX, (row.Height - size) / 2, size, size);
+                textLeft += size + (int)(14 * scale);
+            }
+            Rectangle label = new Rectangle(textLeft, (int)(10 * scale), (int)left - textLeft - insetX, row.Height / 3);
+            TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis;
+            using (Font title = new Font("Segoe UI", 11F, FontStyle.Bold))
+                TextRenderer.DrawText(g, row.Text, title, label, row.Enabled ? row.ForeColor : SystemColors.GrayText, flags);
+            label.Y += (int)(24 * scale);
+            TextRenderer.DrawText(g, row.AccessibleDescription, row.Font, label, Color.FromArgb(193, 189, 210), flags);
+        }
+    }
+
+    internal sealed class ProfileSwitch : RadioButton
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            RoundedUI.DrawSwitch(this, e.Graphics, Checked);
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -12, -7));
+        }
+    }
+
+    internal sealed class OptionSwitch : CheckBox
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            RoundedUI.DrawSwitch(this, e.Graphics, Checked);
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -12, -7));
+        }
+    }
+
+    internal sealed class RoundedButton : Button
+    {
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            bool hover = Enabled && ClientRectangle.Contains(PointToClient(Cursor.Position));
+            Color fill = BackColor;
+            if (!Enabled) fill = Color.FromArgb(53, 51, 68);
+            else if (hover) fill = BackColor == Color.White ? Color.FromArgb(237, 229, 255) : ControlPaint.Dark(BackColor, 0.1F);
+            Color edge = Focused ? Color.MediumPurple : FlatAppearance.BorderColor;
+            RoundedUI.Surface(this, e.Graphics, fill, edge, 13);
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Enabled ? ForeColor : SystemColors.GrayText,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -9, -6));
+        }
+    }
+
     internal sealed class PatcherForm : Form
     {
         private readonly string installDirectory = Paths.InstallDirectory;
@@ -1880,22 +2320,40 @@ namespace ReArc
         private CheckBox shortcutCheck;
         private CheckBox startMenuCheck;
         private CheckBox flowCheck;
+        private CheckBox iconCheck;
         private CheckBox backupCheck;
         private ProgressBar progressBar;
         private Label progressLabel;
         private Button patchButton;
         private Button launchButton;
-        private Button undoButton;
-        private Button backupButton;
+        private readonly ContextMenuStrip toolsMenu = new ContextMenuStrip();
+        private readonly ToolStripMenuItem undoButton = new ToolStripMenuItem("Undo shortcut changes");
+        private readonly ToolStripMenuItem backupButton = new ToolStripMenuItem("Backups and recovery");
+        private readonly Label profileHint;
+        private readonly Panel startPage;
+        private readonly Panel sidebar;
+        private readonly Label backupPath;
+        private readonly string[] stepNames = { "Profile", "Shortcuts", "Backups", "Review" };
+
+        [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            int dark = 1;
+            DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+        }
         private Button closeButton;
 
-        private static readonly Color Ink = Color.FromArgb(31, 35, 68);
-        private static readonly Color Muted = Color.FromArgb(81, 90, 116);
+        private static readonly Color Ink = Color.FromArgb(245, 243, 253);
+        private static readonly Color Muted = Color.FromArgb(182, 179, 201);
 
         private static Label AddLabel(Control parent, string text, int x, int y, Color color)
         {
             Label label = new Label();
             label.Text = text;
+            label.UseMnemonic = false;
             label.AutoSize = true;
             label.ForeColor = color;
             label.BackColor = Color.Transparent;
@@ -1907,29 +2365,33 @@ namespace ReArc
         private Panel AddSection(string title)
         {
             Panel panel = new Panel();
-            panel.Bounds = new Rectangle(24, 171, 772, 288);
-            panel.BackColor = Color.White;
+            panel.Bounds = new Rectangle(278, 62, 606, 426);
+            panel.BackColor = BackColor;
             Controls.Add(panel);
-            Label heading = AddLabel(panel, title, 18, 12, Ink);
-            heading.Font = new Font("Segoe UI", 15F, FontStyle.Bold);
+            Label heading = AddLabel(panel, title, 0, 0, Ink);
+            heading.Font = new Font("Segoe UI", 22F, FontStyle.Bold);
             return panel;
         }
 
-        private static CheckBox AddOption(Panel panel, string text, int top)
+        private static CheckBox AddOption(Panel panel, string text, string detail, int top)
         {
-            CheckBox option = new CheckBox();
-            option.Bounds = new Rectangle(22, top, 728, 26);
+            CheckBox option = new OptionSwitch();
+            option.Cursor = Cursors.Hand;
+            option.Bounds = new Rectangle(0, top, 606, 70);
             option.Text = text;
+            option.AccessibleDescription = detail;
             option.Checked = true;
             panel.Controls.Add(option);
             return option;
         }
 
-        private static RadioButton AddProfile(Panel panel, string text, int top)
+        private static RadioButton AddProfile(Panel panel, string text, string detail, int top)
         {
-            RadioButton choice = new RadioButton();
-            choice.Bounds = new Rectangle(22, top, 728, 26);
+            RadioButton choice = new ProfileSwitch();
+            choice.Cursor = Cursors.Hand;
+            choice.Bounds = new Rectangle(0, top, 606, 70);
             choice.Text = text;
+            choice.AccessibleDescription = detail;
             panel.Controls.Add(choice);
             return choice;
         }
@@ -1940,7 +2402,7 @@ namespace ReArc
             Text = "ReArc Patcher";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Color.FromArgb(246, 241, 255);
+            BackColor = Color.FromArgb(23, 22, 32);
             ForeColor = Ink;
             Font = new Font("Segoe UI", 10F);
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -1948,13 +2410,14 @@ namespace ReArc
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScroll = true;
-            ClientSize = new Size(820, 616);
+            ClientSize = new Size(922, 582);
 
             Panel header = new Panel();
-            header.Bounds = new Rectangle(0, 0, 820, 96);
-            header.BackColor = Color.FromArgb(26, 10, 54);
-            Stream iconStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("ReArc.ico");
-            Icon headerIcon = new Icon(iconStream, 128, 128);
+            sidebar = header;
+            header.Bounds = new Rectangle(0, 0, 240, 582);
+            header.BackColor = Color.FromArgb(17, 14, 29);
+            Stream iconStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("ReArcTile.png");
+            Image headerIcon = Image.FromStream(iconStream);
             header.Disposed += delegate
             {
                 headerIcon.Dispose();
@@ -1962,139 +2425,141 @@ namespace ReArc
             };
             header.Paint += delegate(object sender, PaintEventArgs pe)
             {
-                using (LinearGradientBrush brush = new LinearGradientBrush(
-                    header.ClientRectangle, Color.FromArgb(22, 9, 47), Color.FromArgb(83, 22, 123), 0F))
-                {
-                    pe.Graphics.FillRectangle(brush, header.ClientRectangle);
-                }
-                int side = header.Height * 52 / 86;
-                pe.Graphics.DrawIcon(headerIcon, new Rectangle(header.Width / 32, (header.Height - side) / 2, side, side));
                 Graphics g = pe.Graphics;
+                g.ScaleTransform(header.Width / 240F, header.Height / 582F);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.ScaleTransform(header.Width / 820F, header.Height / 96F);
-                g.TranslateTransform(742, 48);
-                using (Pen orbit = new Pen(Color.MediumPurple, 2))
-                {
-                    g.RotateTransform(-18);
-                    g.DrawEllipse(orbit, -54, -15, 108, 30);
-                    g.RotateTransform(18);
-                }
-                using (LinearGradientBrush planet = new LinearGradientBrush(
-                    new Rectangle(-28, -28, 56, 56), Color.HotPink, Color.MediumPurple, 65F))
-                    g.FillEllipse(planet, -28, -28, 56, 56);
-                g.FillEllipse(Brushes.MidnightBlue, -12, -7, 5, 10);
-                g.FillEllipse(Brushes.MidnightBlue, 7, -7, 5, 10);
-                using (Pen smile = new Pen(Color.MidnightBlue, 2))
-                    g.DrawArc(smile, -6, 2, 12, 9, 10, 160);
-                g.FillEllipse(Brushes.White, -43, -25, 5, 5);
-                g.FillEllipse(Brushes.Pink, 39, 18, 7, 7);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                g.DrawImage(headerIcon, new Rectangle(19, 21, 58, 58));
+                DrawSteps(g);
+                DrawOrbit(g);
             };
             Controls.Add(header);
-            Label title = AddLabel(header, "ReArc Patcher", 90, 9, Color.White);
-            title.Font = new Font("Segoe UI", 20F, FontStyle.Bold);
-            AddLabel(header, "Give Arc a fresh orbit with a separate local profile.",
-                94, 51, Color.FromArgb(221, 225, 255));
+            AddLabel(header, "ReArc", 80, 31, Color.White).Font = new Font("Segoe UI", 18F, FontStyle.Bold);
+            arcInfo = AddLabel(this, "Looking for Arc…", 282, 28, Color.FromArgb(151, 227, 201));
+            arcInfo.Font = new Font("Segoe UI", 9.5F);
 
-            arcInfo = AddLabel(this, "Checking for Arc...", 24, 106, Muted);
-            arcInfo.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
+            Panel data = AddSection("Choose your profile");
+            profileHint = AddLabel(data, "", 4, 46, Muted);
+            keepRadio = AddProfile(data, "Keep my ReArc profile", "Continue with your current sign-ins, Spaces and history.", 78);
+            copyRadio = AddProfile(data, "Import from Arc", "Copy your Spaces, history, bookmarks and settings.", 156);
+            cleanRadio = AddProfile(data, "Start fresh", "Use a separate profile without importing from Arc.", 234);
 
-            Panel data = AddSection("Where should we start?");
-            keepRadio = AddProfile(data, "Keep my existing ReArc profile", 56);
-            copyRadio = AddProfile(data, "Copy my Arc Spaces, history, bookmarks and settings", 91);
-            cleanRadio = AddProfile(data, "Start with a clean ReArc profile", 126);
-            Label hint = AddLabel(data, "", 40, 161, Muted);
-            EventHandler updateHint = delegate
-            {
-                bool replacing = copyRadio.Checked && existingProfile;
-                hint.ForeColor = replacing ? Color.FromArgb(156, 67, 13) : Muted;
-                if (replacing)
-                    hint.Text = "Refreshing replaces the ReArc copy, including its saved sign-ins and browsing changes.";
-                else if (keepRadio.Checked)
-                    hint.Text = "Your ReArc sign-ins, Spaces and browsing history stay in place.";
-                else if (cleanRadio.Checked)
-                    hint.Text = "Use a separate profile without importing your Arc data.";
-                else
-                    hint.Text = "ReArc reads your original Arc data to create a separate copy.";
-            };
-            keepRadio.CheckedChanged += updateHint;
-            copyRadio.CheckedChanged += updateHint;
-            cleanRadio.CheckedChanged += updateHint;
-
-            AddLabel(data, "Start page", 18, 211, Ink);
+            startPage = new Panel();
+            startPage.Bounds = new Rectangle(0, 323, 606, 90);
+            data.Controls.Add(startPage);
+            AddLabel(startPage, "Start page", 3, 0, Ink).Font = new Font("Segoe UI", 11F, FontStyle.Bold);
             urlBox = new TextBox();
-            urlBox.Bounds = new Rectangle(116, 208, 634, 26);
+            Panel field = new Panel();
+            field.Bounds = new Rectangle(0, 30, 606, 46);
+            field.BackColor = Color.FromArgb(35, 34, 46);
+            field.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                Color edge = urlBox.Focused ? Color.MediumPurple : Color.FromArgb(64, 60, 82);
+                RoundedUI.Surface(field, e.Graphics, field.BackColor, edge, 13);
+            };
+            startPage.Controls.Add(field);
+            urlBox.BorderStyle = BorderStyle.None;
+            urlBox.BackColor = field.BackColor;
+            urlBox.ForeColor = Ink;
+            urlBox.Bounds = new Rectangle(15, 13, 572, 20);
+            urlBox.GotFocus += delegate { field.Invalidate(); };
+            urlBox.LostFocus += delegate { field.Invalidate(); };
             urlBox.Text = "https://www.google.com/";
-            data.Controls.Add(urlBox);
-            AddLabel(data, "Use an HTTP or HTTPS address. Open local files in Arc with Ctrl+O.", 113, 243, Muted);
+            field.Controls.Add(urlBox);
 
-            Panel options = AddSection("Make Arc feel at home");
-            Label guard = AddLabel(options, "Always on  ·  Block shutdown sign-out, the farewell banner and automatic updates",
-                18, 56, Color.FromArgb(68, 54, 170));
-            guard.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
-            shortcutCheck = AddOption(options, "Take over my existing Arc shortcuts on the taskbar, desktop and Start Menu", 97);
-            startMenuCheck = AddOption(options, "Add 'Arc (ReArc)' to the Start Menu", 134);
-            backupCheck = AddOption(options, "Back up Arc's small settings files before patching", 171);
-            flowCheck = AddOption(options, "Connect Flow Launcher web searches to ReArc (restarts Flow Launcher)", 208);
-            AddLabel(this, "The built-in Arc app still opens stock Arc. Use an updated shortcut or 'Arc (ReArc)'.",
-                24, 468, Muted);
+
+            Panel options = AddSection("How do you open Arc?");
+            AddLabel(options, "Choose which links should open your ReArc profile.", 4, 48, Muted);
+            shortcutCheck = AddOption(options, "Use my existing shortcuts", "Update Arc links on the taskbar, desktop and Start menu.", 86);
+            startMenuCheck = AddOption(options, "Add Arc (ReArc) to Start", "The built-in Arc entry will still open the original browser.", 164);
+            iconCheck = AddOption(options, "Use the ReArc icon", "", 242);
+            iconCheck.CheckedChanged += delegate { UpdateIconPreview(); };
+            flowCheck = AddOption(options, "Connect Flow Launcher", "Send web searches to ReArc. Flow will restart if it’s open.", 320);
+            AddLabel(options, "ReArc blocks shutdown sign-out, the farewell banner and automatic updates.", 4, 397, Muted);
+
+            Panel backups = AddSection("Backups & recovery");
+            AddLabel(backups, "Each snapshot lets you restore settings from before a change.", 4, 46, Muted);
+            backupCheck = AddOption(backups, "Back up Arc settings", "Save a dated copy of Arc’s small settings files before patching.", 78);
+            AddLabel(backups, "Your browsing profile is separate. Refreshing it can replace saved sign-ins.\n" +
+                "ReArc also saves shortcuts and Flow Launcher settings when it changes them.", 4, 160, Muted);
+            AddLabel(backups, "Save location", 4, 218, Ink).Font = new Font("Segoe UI", 11F, FontStyle.Bold);
+            backupPath = AddLabel(backups, "", 4, 247, Muted);
+            backupPath.AutoSize = false;
+            backupPath.AutoEllipsis = true;
+            backupPath.UseMnemonic = false;
+            backupPath.Size = new Size(423, 28);
+            Button manage = MakeButton("Manage backups", new Point(438, 224), new Size(166, 44), false);
+            manage.Click += delegate { backupButton.PerformClick(); };
+            backups.Controls.Add(manage);
+            AddLabel(backups, "Free up space later", 4, 299, Ink).Font = new Font("Segoe UI", 11F, FontStyle.Bold);
+            AddLabel(backups, "Reopen ReArc Patcher and choose Tools → Backups and recovery.\n" +
+                "Check the sizes, select old snapshots and choose Delete selected.\n" +
+                "Keep shortcut backups if you want to undo those changes.", 4, 329, Muted);
 
             progressBar = new ProgressBar();
-            progressBar.Bounds = new Rectangle(24, 496, 772, 6);
+            progressBar.Bounds = new Rectangle(278, 483, 606, 5);
+            progressBar.Visible = false;
             Controls.Add(progressBar);
-            progressLabel = AddLabel(this, "Ready.", 24, 507, Muted);
+            progressLabel = AddLabel(this, "", 278, 489, Muted);
             progressLabel.AutoSize = false;
             progressLabel.AutoEllipsis = true;
-            progressLabel.Size = new Size(772, 26);
+            progressLabel.Size = new Size(606, 32);
+            progressLabel.Visible = false;
+            progressLabel.TextChanged += delegate { progressLabel.Visible = progressLabel.Text.Length > 0; };
 
-            patchButton = MakeButton("Patch my Arc", new Point(626, 558), new Size(170, 38), true);
+            patchButton = MakeButton("Patch my Arc", new Point(712, 516), new Size(172, 46), true);
             patchButton.Click += PatchButtonClick;
             Controls.Add(patchButton);
 
-            launchButton = MakeButton("Launch Arc now", new Point(24, 558), new Size(128, 38), false);
-            launchButton.Enabled = false;
+            launchButton = MakeButton("Launch Arc", new Point(20, 468), new Size(200, 42), false);
             launchButton.Click += LaunchButtonClick;
-            Controls.Add(launchButton);
-
-            undoButton = MakeButton("Undo shortcut changes", new Point(160, 558), new Size(170, 38), false);
-            undoButton.Enabled = false;
+            header.Controls.Add(launchButton);
+            Button toolsButton = MakeButton("Tools  ▾", new Point(20, 519), new Size(200, 42), false);
+            header.Controls.Add(toolsButton);
+            toolsMenu.ShowImageMargin = false;
+            toolsMenu.Items.Add(backupButton);
+            toolsMenu.Items.Add(undoButton);
+            toolsButton.Click += delegate { toolsMenu.Show(toolsButton, 0, toolsButton.Height); };
             undoButton.Click += UndoButtonClick;
-            Controls.Add(undoButton);
-
-            backupButton = MakeButton("Backups...", new Point(338, 558), new Size(100, 38), false);
             backupButton.Click += delegate(object sender, EventArgs e)
             {
                 using (BackupManagerForm form = new BackupManagerForm())
                 {
                     form.ShowDialog(this);
                 }
+                UpdateBackupPath();
             };
-            Controls.Add(backupButton);
-
-            closeButton = MakeButton("Close", new Point(446, 558), new Size(78, 38), false);
+            foreach (Button tool in new Button[] { launchButton, toolsButton })
+            {
+                tool.BackColor = Color.FromArgb(37, 31, 53);
+                tool.ForeColor = Color.White;
+                tool.FlatAppearance.BorderColor = Color.FromArgb(56, 49, 76);
+            }
+            closeButton = MakeButton("Close", new Point(278, 516), new Size(94, 46), false);
             closeButton.Click += delegate(object sender, EventArgs e) { Close(); };
             Controls.Add(closeButton);
 
-            pages = new Panel[] { data, options, AddSection("One last look") };
-            summary = AddLabel(pages[2], "", 20, 58, Ink);
-            summary.UseMnemonic = false;
-            summary.AutoSize = false;
-            summary.AutoEllipsis = true;
-            summary.Size = new Size(728, 168);
-            summary.Font = new Font("Segoe UI", 10.5F);
-            warning = AddLabel(pages[2], "", 20, 244, Color.FromArgb(166, 23, 88));
-            warning.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
-            string[] names = { "1   Your profile", "2   Shortcuts & extras", "3   Review" };
-            for (int i = 0; i < pages.Length; i++)
+            pages = new Panel[] { data, options, backups, AddSection("Review your setup") };
+            AddLabel(pages[3], "Use Back to change any choice before patching.", 4, 48, Muted);
+            string[] fields = { "Profile", "Start page", "Existing shortcuts", "Start menu", "Browser icon", "Flow Launcher", "Arc settings backup" };
+            reviewValues = new Label[fields.Length];
+            for (int i = 0; i < fields.Length; i++)
             {
-                Label tab = AddLabel(this, names[i], 24 + i * 260, 135, Muted);
-                tab.UseMnemonic = false;
-                tab.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
-                tab.AutoSize = false;
-                tab.Size = new Size(252, 32);
-                tab.TextAlign = ContentAlignment.MiddleCenter;
-                steps[i] = tab;
+                int y = 86 + 37 * i;
+                AddLabel(pages[3], fields[i], 4, y, Muted);
+                Label value = AddLabel(pages[3], "", 200, y, Ink);
+                value.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
+                value.AutoSize = false;
+                value.AutoEllipsis = true;
+                value.Size = new Size(400, 26);
+                reviewValues[i] = value;
             }
-            back = MakeButton("Back", new Point(532, 558), new Size(86, 38), false);
+            warning = AddLabel(pages[3], "", 4, 356, Color.FromArgb(255, 185, 199));
+            warning.AutoSize = false;
+            warning.Size = new Size(595, 60);
+            warning.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
+            back = MakeButton("Back", new Point(278, 516), new Size(100, 46), false);
             next = MakeButton("Next", patchButton.Location, patchButton.Size, true);
             back.Click += delegate { ShowStep(step - 1); };
             next.Click += delegate { ShowStep(step + 1); };
@@ -2104,14 +2569,13 @@ namespace ReArc
             tips.SetToolTip(keepRadio, "Use this to keep your current ReArc sign-ins and browsing changes.");
             tips.SetToolTip(copyRadio, "Copies the original Arc data. Any previous copy in the Profile folder is replaced.");
             tips.SetToolTip(cleanRadio, "Uses the separate Profile-Clean folder without importing from Arc.");
-            tips.SetToolTip(urlBox, "The page that opens when you launch ReArc without a link.");
-            tips.SetToolTip(guard, "ReArc supplies these settings every time it launches Arc.");
+            tips.SetToolTip(urlBox, "Enter an HTTP or HTTPS address. Open local files in Arc with Ctrl+O.");
             tips.SetToolTip(shortcutCheck, "Saves the original links so Undo shortcut changes can restore them.");
             tips.SetToolTip(startMenuCheck, "Adds a separate Arc (ReArc) entry to Windows Start.");
             tips.SetToolTip(backupCheck, "Saves small settings files only. This excludes your full browsing profile.");
             tips.SetToolTip(flowCheck, "Routes web searches to ReArc. You will be asked before Flow Launcher restarts.");
-            tips.SetToolTip(backupButton, "Choose a backup folder, restore settings or delete snapshots.");
-            tips.SetToolTip(undoButton, "Restore the saved Windows shortcuts.");
+            tips.SetToolTip(iconCheck, "To change this later, keep your ReArc profile and patch again. Windows may cache pinned icons.");
+            tips.SetToolTip(toolsButton, "Manage backups or restore your original shortcuts.");
             tips.SetToolTip(launchButton, "Open the installed ReArc runtime with its saved settings.");
             tips.SetToolTip(patchButton, "Apply these choices after closing every Arc window.");
             slide.Interval = 16;
@@ -2125,6 +2589,7 @@ namespace ReArc
             Load += delegate
             {
                 LoadStateIntoForm();
+                UpdateIconPreview();
                 origin = data.Left;
                 ShowStep(0);
             };
@@ -2134,24 +2599,23 @@ namespace ReArc
 
         private Button MakeButton(string text, Point location, Size size, bool primary)
         {
-            Button button = new Button();
+            Button button = new RoundedButton();
             button.Text = text;
             button.Location = location;
             button.Size = size;
             button.FlatStyle = FlatStyle.Flat;
             button.FlatAppearance.BorderSize = primary ? 0 : 1;
-            button.FlatAppearance.BorderColor = Color.FromArgb(207, 195, 230);
+            button.FlatAppearance.BorderColor = Color.FromArgb(66, 61, 84);
             button.Cursor = Cursors.Hand;
-            button.BackColor = primary ? Color.FromArgb(105, 45, 210) : Color.White;
-            button.ForeColor = primary ? Color.White : Color.FromArgb(45, 50, 72);
-            button.Font = new Font("Segoe UI", 9.5F, primary ? FontStyle.Bold : FontStyle.Regular);
+            button.BackColor = primary ? Color.FromArgb(119, 72, 232) : Color.FromArgb(39, 37, 52);
+            button.ForeColor = Color.White;
+            button.Font = new Font("Segoe UI", 10.5F, primary ? FontStyle.Bold : FontStyle.Regular);
             button.UseVisualStyleBackColor = false;
             return button;
         }
 
         private readonly Panel[] pages;
-        private readonly Label[] steps = new Label[3];
-        private readonly Label summary;
+        private readonly Label[] reviewValues;
         private readonly Label warning;
         private readonly Button next;
         private readonly Button back;
@@ -2159,6 +2623,80 @@ namespace ReArc
         private readonly System.Windows.Forms.Timer slide = new System.Windows.Forms.Timer();
         private int step;
         private int origin;
+
+        private void UpdateIconPreview()
+        {
+            Image previous = iconCheck.Image;
+            iconCheck.Image = null;
+            if (previous != null) previous.Dispose();
+            iconCheck.AccessibleDescription = iconCheck.Checked
+                ? "On  ·  Ringed ReArc icon on shortcuts and the taskbar"
+                : "Off  ·  Original Arc icon on shortcuts and the taskbar";
+            string file = Application.ExecutablePath;
+            if (!iconCheck.Checked)
+            {
+                if (arc == null || string.IsNullOrEmpty(arc.ExePath)) return;
+                string location = TaskbarIdentity.IconLocation(new PatchOptions { ArcExe = arc.ExePath, UseReArcIcon = false });
+                file = location.Substring(0, location.LastIndexOf(','));
+            }
+            try
+            {
+                using (Icon preview = Icon.ExtractAssociatedIcon(file))
+                    if (preview != null) iconCheck.Image = preview.ToBitmap();
+            }
+            catch (Exception ex) { Debug.WriteLine(ex.Message); }
+            iconCheck.Invalidate();
+        }
+
+        private void UpdateBackupPath()
+        {
+            backupPath.Text = BackupStore.Root;
+            tips.SetToolTip(backupPath, backupPath.Text);
+        }
+
+        private void DrawSteps(Graphics g)
+        {
+            using (Font caption = new Font("Segoe UI", 15F, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font number = new Font("Segoe UI", 13F, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (StringFormat center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            using (Brush active = new SolidBrush(Color.FromArgb(53, 40, 82)))
+            using (Brush accent = new SolidBrush(Color.FromArgb(148, 104, 255)))
+            using (Brush muted = new SolidBrush(Muted))
+            {
+                for (int i = 0; i < stepNames.Length; i++)
+                {
+                    int y = 108 + i * 52;
+                    if (step == i)
+                    {
+                        using (GraphicsPath highlight = RoundedUI.Shape(new Rectangle(18, y, 204, 46), 14))
+                            g.FillPath(active, highlight);
+                    }
+                    Rectangle circle = new Rectangle(32, y + 10, 26, 26);
+                    g.FillEllipse(i <= step ? accent : active, circle);
+                    g.DrawString(i < step ? "✓" : (i + 1).ToString(), number, Brushes.White, circle, center);
+                    g.DrawString(stepNames[i], caption, i == step ? Brushes.White : muted, 70, y + 13);
+                }
+            }
+        }
+
+        private static void DrawOrbit(Graphics g)
+        {
+            GraphicsState state = g.Save();
+            g.TranslateTransform(118, 387);
+            g.RotateTransform(-18);
+            using (Pen orbit = new Pen(Color.FromArgb(90, 142, 107, 226), 1F))
+            using (LinearGradientBrush planet = new LinearGradientBrush(
+                new Rectangle(-39, -39, 78, 78), Color.FromArgb(246, 115, 216), Color.FromArgb(50, 26, 145), 85F))
+            {
+                g.DrawEllipse(orbit, -155, -48, 310, 96);
+                g.DrawEllipse(orbit, -180, -66, 360, 132);
+                g.FillEllipse(Brushes.Plum, 68, -46, 6, 6);
+                g.DrawEllipse(orbit, -88, -15, 176, 30);
+                g.FillEllipse(planet, -39, -39, 78, 78);
+                g.DrawArc(Pens.Thistle, -88, -15, 176, 30, 0, 180);
+            }
+            g.Restore(state);
+        }
 
         private void ShowStep(int target)
         {
@@ -2168,30 +2706,34 @@ namespace ReArc
             for (int i = 0; i < pages.Length; i++)
             {
                 pages[i].Visible = i == step;
-                steps[i].BackColor = i == step ? Color.FromArgb(105, 45, 210) : Color.FromArgb(232, 223, 249);
-                steps[i].ForeColor = i == step ? Color.White : Muted;
             }
+            sidebar.Invalidate();
+            if (pages[step] == backupCheck.Parent) UpdateBackupPath();
+            closeButton.Visible = step == 0;
             back.Visible = step > 0;
-            next.Visible = step < 2;
-            next.Text = step == 0 ? "Next  →" : "Review  →";
-            patchButton.Visible = step == 2;
-            if (step == 2)
+            bool review = step == pages.Length - 1;
+            next.Visible = !review;
+            next.Text = step == pages.Length - 2 ? "Review  →" : "Continue  →";
+            patchButton.Visible = review;
+            if (review)
             {
                 string profile = keepRadio.Checked ? keepRadio.Text : copyRadio.Checked ? copyRadio.Text : cleanRadio.Text;
-                summary.Text = profile + "\n" +
-                    "Existing shortcuts    " + (shortcutCheck.Checked ? "Update" : "Keep as they are") + "\n" +
-                    "Start Menu    " + (startMenuCheck.Checked ? "Add Arc (ReArc)" : "Skip") + "\n" +
-                    "Settings backup    " + (backupCheck.Checked ? "Save a snapshot" : "Skip") + "\n" +
-                    "Flow Launcher    " + (flowCheck.Checked ? "Connect web searches" : "Leave as is") + "\n" +
-                    "Start page    " + urlBox.Text.Trim();
-                tips.SetToolTip(summary, summary.Text);
+                reviewValues[0].Text = profile;
+                reviewValues[1].Text = urlBox.Text.Trim();
+                reviewValues[2].Text = shortcutCheck.Checked ? "Open ReArc" : "Leave unchanged";
+                reviewValues[3].Text = startMenuCheck.Checked ? "Add Arc (ReArc)" : "Skip";
+                reviewValues[4].Text = iconCheck.Checked ? "ReArc" : "Original Arc";
+                reviewValues[5].Text = flowCheck.Checked ? "Connect web searches" : "Leave unchanged";
+                reviewValues[6].Text = backupCheck.Checked ? "Save a snapshot" : "Skip";
+                tips.SetToolTip(reviewValues[1], urlBox.Text.Trim());
                 warning.Text = existingProfile && copyRadio.Checked
                     ? "Refreshing replaces the ReArc copy and its saved sign-ins. Go back to keep it."
                     : "Close all Arc windows before you click Patch my Arc.";
             }
+            pages[step].Left = origin;
             if (direction != 0 && SystemInformation.IsMenuAnimationEnabled && !SystemInformation.HighContrast)
             {
-                pages[step].Left = origin + direction * 18;
+                pages[step].Left = origin + direction * 28;
                 slide.Start();
             }
         }
@@ -2200,10 +2742,42 @@ namespace ReArc
         {
             if (disposing)
             {
+                toolsMenu.Dispose();
+                if (iconCheck != null && iconCheck.Image != null) iconCheck.Image.Dispose();
                 slide.Dispose();
                 tips.Dispose();
             }
             base.Dispose(disposing);
+        }
+
+        private void ShowProfileChoices(bool hasProfile, bool canImport)
+        {
+            existingProfile = hasProfile;
+            keepRadio.Visible = hasProfile;
+            keepRadio.Enabled = hasProfile;
+            copyRadio.Enabled = canImport;
+            if (hasProfile)
+            {
+                profileHint.Text = "We found your existing ReArc profile.";
+                copyRadio.Text = "Refresh from Arc";
+                copyRadio.AccessibleDescription = "Replaces your ReArc copy, including saved sign-ins.";
+            }
+            else
+            {
+                profileHint.Text = "Choose how to get started. Your original Arc data stays in place.";
+                copyRadio.Text = "Import from Arc";
+                copyRadio.AccessibleDescription = "Copy your Spaces, history, bookmarks and settings.";
+            }
+            if (!canImport)
+                copyRadio.AccessibleDescription = "No local Arc data was found to import.";
+
+            int gap = (int)Math.Round(keepRadio.Height * 8.0 / 70);
+            copyRadio.Top = hasProfile ? keepRadio.Bottom + gap : keepRadio.Top;
+            cleanRadio.Top = copyRadio.Bottom + gap;
+            startPage.Top = cleanRadio.Bottom + gap * 2;
+            if (hasProfile) keepRadio.Checked = true;
+            else if (canImport) copyRadio.Checked = true;
+            else cleanRadio.Checked = true;
         }
 
         private void LoadStateIntoForm()
@@ -2217,27 +2791,14 @@ namespace ReArc
                 arc = null;
             }
 
+            patchButton.Enabled = arc != null && arc.IsSupported;
             if (arc == null)
-            {
-                arcInfo.Text = "Arc for Windows was not found. Install Arc before running ReArc Patcher.";
-                arcInfo.ForeColor = Color.Firebrick;
-                patchButton.Enabled = false;
-                copyRadio.Enabled = false;
-            }
+                arcInfo.Text = "Install Arc for Windows to continue.";
             else if (!arc.IsSupported)
-            {
-                arcInfo.Text = string.Format(
-                    "Found Arc {0}. This patcher is validated only for Arc {1}.",
-                    arc.Version, ArcLocator.SupportedVersion);
-                arcInfo.ForeColor = Color.Firebrick;
-                patchButton.Enabled = false;
-            }
+                arcInfo.Text = "Arc " + arc.Version + " found. Requires " + ArcLocator.SupportedVersion + ".";
             else
-            {
-                arcInfo.Text = string.Format(
-                    "Arc for Windows {0} detected", arc.Version);
-                arcInfo.ForeColor = Color.FromArgb(24, 116, 77);
-            }
+                arcInfo.Text = "Arc " + arc.Version + " detected";
+            if (!patchButton.Enabled) arcInfo.ForeColor = Color.LightPink;
 
             bool flowAvailable = FlowLauncherIntegration.IsAvailable;
             flowCheck.Visible = flowAvailable;
@@ -2245,63 +2806,24 @@ namespace ReArc
 
             Dictionary<string, string> state = StateStore.Read();
             string currentProfile = StateStore.Get(state, "profile", "Profile");
-            string profileDir;
-            try
-            {
-                profileDir = Path.GetFullPath(Path.Combine(installDirectory, currentProfile));
-            }
-            catch
-            {
-                profileDir = "";
-            }
-            existingProfile = profileDir.Length > 0 &&
-                              File.Exists(Path.Combine(profileDir, "StorableAuthState.json"));
-
-            keepRadio.Visible = existingProfile;
-            keepRadio.Enabled = existingProfile;
-            if (existingProfile)
-            {
-                keepRadio.Checked = true;
-                copyRadio.Text = "Refresh my ReArc copy from Arc's current data";
-            }
-            else
-            {
-                copyRadio.Text = "Copy my Arc Spaces, history, bookmarks and settings (recommended)";
-                copyRadio.Checked = true;
-            }
-
-            if (arc == null || string.IsNullOrEmpty(arc.DataDirectory) || !Directory.Exists(arc.DataDirectory))
-            {
-                copyRadio.Enabled = false;
-                if (!keepRadio.Visible) cleanRadio.Checked = true;
-            }
-
+            bool knownProfile = string.Equals(currentProfile, "Profile", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(currentProfile, "Profile-Clean", StringComparison.OrdinalIgnoreCase);
+            bool hasProfile = knownProfile && File.Exists(Path.Combine(installDirectory, currentProfile, "StorableAuthState.json"));
+            ShowProfileChoices(hasProfile, arc != null && Directory.Exists(arc.DataDirectory));
+            iconCheck.Checked = StateStore.UseReArcIcon(state);
             if (state.ContainsKey("startUrl") && !string.IsNullOrWhiteSpace(state["startUrl"]))
-            {
                 urlBox.Text = state["startUrl"];
-            }
-            if (state.ContainsKey("profile"))
-            {
-                string current = state["profile"];
-                if (!string.Equals(current, "Profile", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(current, "Profile-Clean", StringComparison.OrdinalIgnoreCase))
-                {
-                    // Unknown profile names are not trusted.
-                    existingProfile = false;
-                    keepRadio.Visible = false;
-                    copyRadio.Checked = true;
-                    cleanRadio.Checked = false;
-                }
-            }
 
             launchButton.Enabled = File.Exists(Paths.RuntimePath) && File.Exists(Paths.StatePath);
+            launchButton.Visible = launchButton.Enabled;
             undoButton.Enabled = File.Exists(Paths.ShortcutManifestPath);
             progressBar.Value = 0;
-            progressLabel.Text = "Ready.";
+            progressLabel.Text = "";
         }
 
         private void SetBusy(bool busy)
         {
+            progressBar.Visible = busy;
             back.Enabled = !busy;
             next.Enabled = !busy;
             patchButton.Enabled = !busy && arc != null && arc.IsSupported;
@@ -2318,6 +2840,7 @@ namespace ReArc
             startMenuCheck.Enabled = !busy;
             flowCheck.Enabled = !busy && FlowLauncherIntegration.IsAvailable;
             backupCheck.Enabled = !busy;
+            iconCheck.Enabled = !busy;
             Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
         }
 
@@ -2359,6 +2882,7 @@ namespace ReArc
             options.CreateStartMenuShortcut = startMenuCheck.Checked;
             options.Backup = backupCheck.Checked;
             options.ConfigureFlowLauncher = flowCheck.Checked;
+            options.UseReArcIcon = iconCheck.Checked;
             options.ArcExe = arc.ExePath;
             options.ArcVersion = arc.Version;
             options.ArcDataDirectory = arc.DataDirectory;
@@ -2430,7 +2954,7 @@ namespace ReArc
             worker.RunWorkerAsync(options);
         }
 
-        private void WorkerCompleted(object sender, RunWorkerCompletedEventArgs e)
+        private async void WorkerCompleted(object sender, RunWorkerCompletedEventArgs e)
         {
             if (e.Error != null)
             {
@@ -2453,6 +2977,11 @@ namespace ReArc
                     progressLabel.Text = m;
                     progressLabel.Refresh();
                 });
+                if (result.UpdatedPins.Count > 0)
+                {
+                    progressLabel.Text = "Refreshing the taskbar icon…";
+                    await PatchEngine.RefreshPins(result);
+                }
                 progressBar.Value = 100;
                 progressLabel.Text = "ReArc is ready. Use your Arc shortcut or the new Arc (ReArc) Start Menu entry.";
             }
@@ -2484,14 +3013,9 @@ namespace ReArc
                 runningFlowWasStopped = false;
             }
 
-            existingProfile = true;
-            keepRadio.Visible = true;
-            keepRadio.Text = "Keep my existing ReArc profile (changes from last time are kept)";
-            copyRadio.Text = "Refresh my ReArc copy from Arc's current data";
-            if (!keepRadio.Checked && !copyRadio.Checked && !cleanRadio.Checked)
-            {
-                keepRadio.Checked = true;
-            }
+            ShowProfileChoices(true, Directory.Exists(arc.DataDirectory));
+            launchButton.Visible = true;
+            ShowStep(pages.Length - 1);
             SetBusy(false);
 
             MessageBox.Show(this,
@@ -2567,7 +3091,7 @@ namespace ReArc
 
         private void PatcherFormClosing(object sender, FormClosingEventArgs e)
         {
-            if (worker != null && worker.IsBusy)
+            if (!closeButton.Enabled || (worker != null && worker.IsBusy))
             {
                 e.Cancel = true;
                 MessageBox.Show(this, "Wait for the current patch operation to finish before closing.",

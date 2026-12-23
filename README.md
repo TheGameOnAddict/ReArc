@@ -6,8 +6,8 @@ It needs no administrator rights. It does not modify the installed Arc package o
 
 ## Quick start
 
-1. Close every Arc window.
-2. Double-click **`ReArc Patcher.exe`** in this folder.
+1. Download **[ReArc-Patcher.exe](https://github.com/TheGameOnAddict/ReArc/releases/latest/download/ReArc-Patcher.exe)** from the [latest release](https://github.com/TheGameOnAddict/ReArc/releases/latest). Verify it with the **SHA256.txt** attached to that release. The executable is unsigned.
+2. Close every Arc window and double-click **ReArc-Patcher.exe**.
 3. Choose your profile and start page, then select **Next**. Keep an existing ReArc profile to preserve sign-ins. **Refresh replaces the migrated copy.** First-time defaults include the following options.
    - copy your current Arc Spaces, history, bookmarks and settings;
    - start at `https://www.google.com/`;
@@ -32,6 +32,7 @@ The resulting ReArc window should open at Google. Use Ctrl+O, the address bar, o
 | **Start page** | The page ReArc opens in a new window. Default: `https://www.google.com/`. Must be `http://` or `https://`. |
 | **Block shutdown sign-out, farewell banner and automatic updates** | Always applied. Pins `arc-force-sign-out-enabled=false`, `arc-farewell-banner-enabled=false`, `arc-updates-dialog-enabled=false`, and `auto-updates-enabled=false`. |
 | **Take over my existing Arc shortcuts** | Finds user-level `.lnk` shortcuts for Arc (taskbar pins, desktop, Start Menu), saves a copy, and points them at the ReArc runtime. |
+| **Use the ReArc icon** | On by default. Requests the ringed A for ReArc browser windows and sets it on managed shortcuts. Turn it off to use Arc’s icon. |
 | **Add Arc (ReArc) to the Start Menu** | Creates a clearly named Start Menu shortcut in `%APPDATA%\Microsoft\Windows\Start Menu\Programs`. |
 | **Connect Flow Launcher web searches to ReArc** | Shows when Flow Launcher's `Settings.json` is present. Sets Flow's Arc custom browser to the ReArc runtime and selects it for web searches. If Flow is open, the patcher asks to restart it: it closes Flow, writes the setting, and reopens Flow. |
 | **Back up Arc's small settings files** | Saves `company.thebrowser.arc.plist` and the `Storable*.json` files under `Arc-settings-<time>`. This is not a copy of the full browser profile. Use the **Backups...** window to restore or delete snapshots and to change where future backups go. |
@@ -45,7 +46,7 @@ Everything ReArc installs is under:
 | Item | Meaning |
 | --- | --- |
 | `ReArc Runtime.exe` | The hidden launcher used by your shortcuts; the same program as ReArc Patcher, with `--run` |
-| `state.ini` | The selected profile and start page |
+| `state.ini` | Selected profile, start page, cached Arc executable and version, and browser icon preference |
 | `Profile\` | Your copied Arc data plus the synthetic local session |
 | `Profile-Clean\` | A fresh profile, if you chose the clean option |
 | `Backups\` | Default backup root: shortcut backups, Flow Launcher settings backups and small Arc-settings snapshots. The root can be changed in **Backups...**. |
@@ -60,6 +61,12 @@ The installed Arc package under `C:\Program Files\WindowsApps` and the original 
 Arc also has a shared UserDefaults file at `%LOCALAPPDATA%\Packages\TheBrowserCompany.Arc_ttt1ap7aakyb4\LocalCache\Local\company.thebrowser.arc.plist`, outside the `Local\Arc` profile folder. Any running Arc process may update that file, so ReArc includes it in the small settings backup rather than assuming it is immutable.
 
 ## Why shortcuts are retargeted
+
+To change the icon later, close Arc, select **Keep my ReArc profile**, set **Use the ReArc icon** under **Shortcuts**, then review and patch again. ReArc updates shortcuts it already manages even if you skip adding other shortcuts. The patcher keeps its own icon.
+
+Arc Debug shortcuts keep their configured debugging port when redirected. If an older build dropped that port, ReArc can recover it from the original shortcut backup. If Windows already reports a missing item on a pin, unpin it and pin the working Start menu shortcut again.
+
+With the switch on, the runtime stays open for the lifetime of the Arc process it starts to apply the icon to new windows. Windows may cache pinned icons or use Arc’s packaged identity. Running browser grouping and icon changes still need live verification.
 
 On this Arc build the farewell takeover is driven by the remote/local `arc-force-sign-out-enabled` flag. A stock launch has no ReArc switches. Attempts to persist the override in Arc's own preferences did not survive its startup path, and a direct copy of the package outside the MSIX identity fails at `Windows.ApplicationModel.AppLifecycle.AppInstance` (`0x80040154`). Replacing the signed MSIX would require creating and trusting a new package certificate and could break Arc.
 
@@ -149,7 +156,7 @@ The GUI is plain .NET Framework WinForms (built into Windows 10/11) and needs no
 
 `build.ps1` invokes `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` and embeds [ReArc.ico](src/ReArc.ico). It writes `ReArc Patcher.exe` and updates `SHA256.txt`. Source: [src\ReArcPatcher.cs](src/ReArcPatcher.cs), per-monitor DPI/long-path manifest: [src\app.manifest](src\app.manifest).
 
-The executable is unsigned; a downloaded copy may produce a Windows SmartScreen warning. The SHA-256 of the copy in this folder is in [SHA256.txt](SHA256.txt).
+Windows SmartScreen may warn about the unsigned executable. The repository’s [SHA256.txt](SHA256.txt) covers only the local build in this folder. GitHub Actions builds releases separately on Windows from tagged source and publishes a matching checksum with each release.
 
 ## Command line (for tests and scripting)
 

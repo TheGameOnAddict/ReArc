@@ -4,6 +4,7 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $source = Join-Path $root 'src\ReArcPatcher.cs'
 $manifest = Join-Path $root 'src\app.manifest'
 $icon = Join-Path $root 'src\ReArc.ico'
+$tile = Join-Path $root 'src\ReArcTile.png'
 $output = Join-Path $root 'ReArc Patcher.exe'
 
 if (-not (Test-Path -LiteralPath $csc)) {
@@ -20,6 +21,7 @@ if (-not (Test-Path -LiteralPath $csc)) {
     /win32manifest:$manifest `
     /win32icon:$icon `
     "/resource:$icon,ReArc.ico" `
+    "/resource:$tile,ReArcTile.png" `
     /out:$output `
     $source
 

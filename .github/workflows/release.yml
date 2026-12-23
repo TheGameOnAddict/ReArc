@@ -1,0 +1,48 @@
+name: Build and release ReArc
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile from source and verify release files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist/src -Force | Out-Null
+          Copy-Item build.ps1 dist
+          Copy-Item -LiteralPath 'src/ReArcPatcher.cs','src/app.manifest','src/ReArc.ico','src/ReArcTile.png' -Destination dist/src
+          ./dist/build.ps1
+          Rename-Item -LiteralPath 'dist/ReArc Patcher.exe' -NewName 'ReArc-Patcher.exe'
+          $hash = (Get-FileHash dist/ReArc-Patcher.exe -Algorithm SHA256).Hash
+          if ($hash -ne (Get-Content dist/SHA256.txt).Split(' ')[0]) { throw 'Checksum mismatch' }
+          Set-Content dist/SHA256.txt "$hash  ReArc-Patcher.exe" -Encoding ascii
+          "SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Publish executable and checksum
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @'
+          Guided setup for an existing **Arc for Windows 1.137.1.2 (x64)** installation.
+
+          Download **ReArc-Patcher.exe** below. Close Arc before applying changes. If you already use ReArc, choose **Keep my ReArc profile** to preserve sign-ins. Refresh replaces the migrated copy.
+
+          - Choose your start page, shortcuts and browser icon.
+          - Connect Flow Launcher and manage settings backups.
+          - Preserve Arc Debug shortcut ports when repatching.
+
+          The executable is unsigned and Windows may show a SmartScreen warning. Compare its SHA-256 with the attached SHA256.txt. Arc is unmaintained. ReArc does not restore cloud services or supply browser security updates.
+          '@
+          gh release create "$env:GITHUB_REF_NAME" dist/ReArc-Patcher.exe dist/SHA256.txt --verify-tag --title "ReArc Patcher $env:GITHUB_REF_NAME" --notes "$notes"

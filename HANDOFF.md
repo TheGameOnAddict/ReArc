@@ -39,11 +39,17 @@ Keep `build.ps1` references in sync if you change UI code or add an icon. The pr
 
 PatcherForm presents profile and start page selection, installation options and a final review. The existing profile is selected when available. Refreshing replaces the migrated copy, including any sign-ins acquired since migration. The required launch guards are always active. Optional Flow Launcher integration appears when settings are available.
 
-The build embeds src/ReArc.ico as the Windows icon and as a managed resource for the header. Both forms use the executable icon. Newly retargeted shortcuts use the runtime icon. Existing installations retain their previous runtime and shortcuts until updated.
+The build uses `src/ReArc.ico` for the transparent Windows icon and embeds `src/ReArcTile.png` for the sidebar. The Shortcuts step controls the browser icon. Repatching updates managed links while preserving the original Undo records. The runtime assigns a common Windows taskbar identity to its browser windows when enabled. This remains unverified against live Arc.
+
+## Taskbar pin handling
+
+Keep Shell shortcut saves and property-store commits on a staging copy outside the pinned folder. Explorer previously tracked a temporary `~RF*.TMP` rename and the pin broke when that file disappeared. The patcher writes the completed bytes back to the existing file in place and sends a shell update notification.
+
+With the original icon selected, the link uses the installed package's `TaskSwitcher_Arc.ico` and the Arc package ID. With the ReArc icon selected, the patcher extracts the embedded icon to `ReArc-Orbit-v4.ico` in the runtime folder. Pin, Start menu and relaunch metadata share this icon and the ReArc group ID. Increment the icon filename when replacing the artwork so Explorer gets a fresh cache key. Match managed links by runtime target and arguments because Windows can rename a pinned copy. Retain explicit debug ports and use the matching Undo backup to recover ports lost by earlier builds.
 
 Do not rename state/config/command-line interfaces:
 
-- `%LOCALAPPDATA%\ReArc\state.ini` keys: `profile`, `startUrl`, `arcExe`, `arcVersion`
+- `%LOCALAPPDATA%\ReArc\state.ini` keys: `profile`, `startUrl`, `arcExe`, `arcVersion`, optional `useReArcIcon` (defaults to true)
 - `%LOCALAPPDATA%\ReArc\config.ini`: `backupRoot`
 - `%LOCALAPPDATA%\ReArc\shortcut-changes.tsv` (base64 TSV used by Undo)
 - CLI switches: `--run`, `--apply`, `--undo`, `--mode=`, `--url=`, `--take-shortcuts`, `--start-menu`, `--backup`, `--flow-launcher`, `--debug-port=`
