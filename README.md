@@ -4,12 +4,16 @@
 
 # ReArc Patcher
 
-Keep using an existing installation of **Arc for Windows 1.137.1.2 (x64)** with a separate local profile. ReArc guides you through importing your Spaces, choosing a start page, and connecting your shortcuts and Flow Launcher searches.
+> [!WARNING]
+> **Do not use Arc for everyday browsing.** Arc no longer receives security updates. Updating ReArc does **not** patch Arc or its Chromium engine. Simply opening a page with malicious content can expose you to an unpatched vulnerability, even if you never sign in or download a file. Use a maintained browser for the web.
+>
+> To study Arc, use an isolated test environment with networking disabled. Choose **Start fresh**, keep personal data and accounts out of it, and leave your everyday shortcuts and Flow Launcher searches unchanged. ReArc does **not** block internet access.
+
+I believe ReArc is most useful as a **working reference for anyone building a successor to Arc**. You can open the original browser, see how Spaces and the sidebar respond as you move between tabs, and compare those interactions with your own implementation.
+
+ReArc is an independent project that requires **Arc for Windows 1.137.1.2 (x64)** to be installed separately. It uses a separate local profile and cannot restore Arc Sync or Arc Max.
 
 **[Download ReArc for Windows](https://github.com/TheGameOnAddict/ReArc/releases/latest/download/ReArc-Patcher.exe)** · [Releases and checksums](https://github.com/TheGameOnAddict/ReArc/releases/latest) · [Build from source](#build-from-source)
-
-> [!WARNING]
-> Arc no longer receives security updates. ReArc cannot restore Arc Sync, Arc Max, or browser security updates. The patcher is an independent project and requires Arc to be installed separately.
 
 ## 🤖 A note on AI and transparency
 
