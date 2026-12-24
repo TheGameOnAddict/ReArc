@@ -44,15 +44,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $notes = @'
-          Guided setup for an existing **Arc for Windows 1.137.1.2 (x64)** installation.
-
-          Download **ReArc-Patcher.exe** below. Close Arc before applying changes. If you already use ReArc, choose **Keep my ReArc profile** to preserve sign-ins. Refresh replaces the migrated copy.
-
-          - Choose your start page, shortcuts and browser icon.
-          - Connect Flow Launcher and manage settings backups.
-          - Preserve Arc Debug shortcut ports when repatching.
-
-          The executable is unsigned and Windows may show a SmartScreen warning. Compare its SHA-256 with the attached SHA256.txt. Arc is unmaintained. ReArc does not restore cloud services or supply browser security updates.
-          '@
-          gh release create "$env:RELEASE_TAG" dist/ReArc-Patcher.exe dist/SHA256.txt LICENSE --verify-tag --title "ReArc Patcher $env:RELEASE_TAG" --notes "$notes"
+          $tag = [regex]::Escape($env:RELEASE_TAG)
+          $entry = [regex]::Match((Get-Content -Raw CHANGELOG.md), "(?ms)^## $tag [^\n]*\n(.+?)(?=^## |\z)")
+          $notes = $entry.Groups[1].Value.Trim()
+          if (!$notes) { throw "Missing changelog entry for $env:RELEASE_TAG" }
+          Set-Content dist/notes.md $notes -Encoding utf8
+          gh release create "$env:RELEASE_TAG" dist/ReArc-Patcher.exe dist/SHA256.txt LICENSE --verify-tag --title "ReArc Patcher $env:RELEASE_TAG" --notes-file dist/notes.md

@@ -43,7 +43,7 @@ namespace ReArc
         public bool CreateStartMenuShortcut = true;
         public bool Backup = true;
         public bool ConfigureFlowLauncher = false;
-        public bool UseReArcIcon = true;
+        public bool UseReArcIcon = true; public bool RemindOnLaunch;
         public string ArcExe = "";
         public string ArcVersion = "";
         public string ArcDataDirectory = "";
@@ -232,7 +232,7 @@ namespace ReArc
             return !string.Equals(Get(state, "useReArcIcon", "true"), "false", StringComparison.OrdinalIgnoreCase);
         }
 
-        public static void Write(string profileName, string startUrl, string arcExe, string arcVersion, bool useReArcIcon)
+        public static void Write(string profileName, string startUrl, string arcExe, string arcVersion, bool useReArcIcon, bool remindOnLaunch)
         {
             Directory.CreateDirectory(Paths.InstallDirectory);
             File.WriteAllLines(Paths.StatePath, new string[]
@@ -242,6 +242,7 @@ namespace ReArc
                 "startUrl=" + startUrl,
                 "arcExe=" + arcExe,
                 "arcVersion=" + arcVersion,
+                "remindOnLaunch=" + (remindOnLaunch ? "true" : "false"),
                 "useReArcIcon=" + (useReArcIcon ? "true" : "false")
             }, TextUtil.Utf8NoBom);
         }
@@ -514,7 +515,7 @@ namespace ReArc
 
             report(96, "Writing the ReArc launch settings...");
             string profileName = Path.GetFileName(result.ProfileDirectory.TrimEnd('\\', '/'));
-            StateStore.Write(profileName, options.StartUrl, arc.ExePath, arc.Version, options.UseReArcIcon);
+            StateStore.Write(profileName, options.StartUrl, arc.ExePath, arc.Version, options.UseReArcIcon, options.RemindOnLaunch);
 
             report(100, "Arc data is ready.");
             return result;
@@ -1349,6 +1350,103 @@ namespace ReArc
         }
     }
 
+    internal sealed class EngineInfo
+    {
+        public Version Chromium;
+        public DateTime? FileDate;
+
+        public static EngineInfo Read(ArcInstall arc)
+        {
+            EngineInfo info = new EngineInfo();
+            if (arc == null || !arc.IsSupported) return info;
+            try
+            {
+                string path = Path.Combine(arc.PackageDirectory ?? Path.GetDirectoryName(arc.ExePath), "ArcCore.dll");
+                string version = FileVersionInfo.GetVersionInfo(path).ProductVersion;
+                Version parsed;
+                if (Version.TryParse(version, out parsed) && parsed.Revision >= 0) info.Chromium = parsed;
+                DateTime date = File.GetLastWriteTimeUtc(path).Date;
+                if (date.Year >= 2023 && date <= DateTime.UtcNow.Date) info.FileDate = date;
+            }
+            catch (Exception ex) { Debug.WriteLine(ex.Message); }
+            return info;
+        }
+
+        public string EngineText
+        {
+            get { return "Chromium   " + (Chromium == null ? "version unavailable" : Chromium.ToString()); }
+        }
+
+        public string AgeText
+        {
+            get
+            {
+                if (!FileDate.HasValue) return "Engine file age unavailable";
+                int days = (DateTime.UtcNow.Date - FileDate.Value).Days;
+                return "Engine file dated " + FileDate.Value.ToString("MMM d, yyyy", CultureInfo.InvariantCulture)
+                    + "   ·   " + days + (days == 1 ? " day" : " days") + " ago";
+            }
+        }
+
+        // Windows Chrome Stable is an upstream comparison, not an Arc patch inventory.
+        public static Version LatestStable()
+        {
+            const string endpoint = "https://versionhistory.googleapis.com/v1/chrome/platforms/win64/channels/stable/versions?order_by=version%20desc&pageSize=1";
+            System.Net.HttpWebRequest request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(endpoint);
+            request.Timeout = request.ReadWriteTimeout = 8000;
+            request.AllowAutoRedirect = false;
+            using (System.Net.WebResponse response = request.GetResponse())
+            using (StreamReader reader = new StreamReader(response.GetResponseStream()))
+            {
+                char[] chars = new char[16385];
+                int n = reader.ReadBlock(chars, 0, chars.Length);
+                if (n == chars.Length) throw new InvalidDataException();
+                return ParseStable(new string(chars, 0, n));
+            }
+        }
+
+        internal static Version ParseStable(string json)
+        {
+            Dictionary<string, object> result = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+            System.Collections.IList rows = (System.Collections.IList)result["versions"];
+            string number = (string)((Dictionary<string, object>)rows[0])["version"];
+            Version value;
+            if (!Version.TryParse(number, out value) || value.Revision < 0) throw new InvalidDataException();
+            return value;
+        }
+    }
+
+    internal sealed class LaunchReminder : Form
+    {
+        public LaunchReminder(EngineInfo info)
+        {
+            Text = "ReArc";
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterScreen;
+            MaximizeBox = MinimizeBox = false;
+            Font = new Font("Segoe UI", 10F);
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(514, 282);
+            BackColor = Color.FromArgb(23,22,32);
+            ForeColor = Color.White;
+            PatcherForm.AddLabel(this, "REARC    /    SECURITY REMINDER", 24, 20, Color.Plum).Font =
+                new Font("Segoe UI", 9F, FontStyle.Bold);
+            PatcherForm.AddLabel(this, "Arc no longer gets security fixes", 21, 48, Color.White).Font =
+                new Font("Segoe UI", 19F, FontStyle.Bold);
+            PatcherForm.AddLabel(this, info.EngineText + "\n" + info.AgeText, 24, 94, Color.FromArgb(196,187,239));
+            PatcherForm.AddLabel(this, "ReArc cannot update Chromium. Even opening a page can\nput your data at risk. Use a maintained browser for the web.", 24, 156, Color.White);
+            Button cancel = PatcherForm.MakeButton("Cancel", new Point(24, 217), new Size(114,44), true);
+            Button open = PatcherForm.MakeButton("Open Arc anyway", new Point(310,217), new Size(180,44), false);
+            cancel.DialogResult = DialogResult.Cancel;
+            open.DialogResult = DialogResult.OK;
+            Controls.Add(cancel);
+            Controls.Add(open);
+            CancelButton = cancel;
+        }
+    }
+
     internal static class RuntimeLauncher
     {
         public static bool HasHttpUrl(string[] args)
@@ -1406,6 +1504,12 @@ namespace ReArc
                     }
                 }
 
+                if (!HasHttpUrl(args) && StateStore.Get(state, "remindOnLaunch", "false") == "true")
+                {
+                    Application.EnableVisualStyles();
+                    using (LaunchReminder warning = new LaunchReminder(EngineInfo.Read(arc)))
+                        if (warning.ShowDialog() != DialogResult.OK) return 0;
+                }
                 string profileName = StateStore.Get(state, "profile", "Profile");
                 string installFull = Path.GetFullPath(Paths.InstallDirectory).TrimEnd('\\') + "\\";
                 string profile = Path.GetFullPath(Path.Combine(Paths.InstallDirectory, profileName));
@@ -1721,6 +1825,7 @@ namespace ReArc
                     Backup = HasFlag(args, "--backup"),
                     ConfigureFlowLauncher = HasFlag(args, "--flow-launcher"),
                     UseReArcIcon = StateStore.UseReArcIcon(StateStore.Read()),
+                    RemindOnLaunch = StateStore.Get(StateStore.Read(), "remindOnLaunch", "false") == "true",
                     ArcExe = arc.ExePath,
                     ArcVersion = arc.Version,
                     ArcDataDirectory = arc.DataDirectory
@@ -1889,7 +1994,7 @@ namespace ReArc
             Load += delegate(object sender, EventArgs e) { ReloadList(); };
         }
 
-        private Button MakeButton(string text, Point location, Size size, bool primary)
+        internal static Button MakeButton(string text, Point location, Size size, bool primary)
         {
             Button button = new RoundedButton();
             button.Text = text;
@@ -2337,7 +2442,7 @@ namespace ReArc
         private readonly Panel startPage;
         private readonly Panel sidebar;
         private readonly Label backupPath;
-        private readonly string[] stepNames = { "Profile", "Shortcuts", "Backups", "Review" };
+        private readonly string[] stepNames = { "Security", "Profile", "Shortcuts", "Backups", "Review" };
 
         [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
@@ -2353,7 +2458,7 @@ namespace ReArc
         private static readonly Color Ink = Color.FromArgb(245, 243, 253);
         private static readonly Color Muted = Color.FromArgb(182, 179, 201);
 
-        private static Label AddLabel(Control parent, string text, int x, int y, Color color)
+        internal static Label AddLabel(Control parent, string text, int x, int y, Color color)
         {
             Label label = new Label();
             label.Text = text;
@@ -2400,6 +2505,52 @@ namespace ReArc
             return choice;
         }
 
+        private static readonly Color Alert = Color.FromArgb(255, 181, 157);
+        private readonly Label engineName, engineDate, checkStatus;
+        private readonly Button checkStable;
+        private readonly CheckBox reminder, acknowledge;
+        private EngineInfo engine;
+
+        private void SetEngine(EngineInfo info)
+        {
+            engine = info;
+            engineName.Text = info.EngineText;
+            engineDate.Text = info.AgeText;
+            checkStable.Enabled = info.Chromium != null;
+            if (!checkStable.Enabled)
+                checkStatus.Text = "We couldn’t verify this Arc installation’s engine version.\nTreat it as unsupported even when the version is unavailable.";
+        }
+
+        private void ShowComparison(Version stable)
+        {
+            checkStable.Enabled = true;
+            checkStatus.ForeColor = Alert;
+            if (stable == null)
+            {
+                checkStatus.Text = "Couldn’t reach Google or read its response. Try again later.\nArc remains unsupported.";
+                return;
+            }
+            if (stable > engine.Chromium)
+                checkStatus.Text = "Newer Windows Chrome Stable release available   ·   " + stable +
+                    "\nArc may be missing security fixes. This check cannot install them.";
+            else
+            {
+                checkStatus.ForeColor = Muted;
+                checkStatus.Text = "Windows Chrome Stable   ·   " + stable + "   ·   No newer version found\nArc remains unsupported. Version numbers cannot confirm safety.";
+            }
+        }
+
+        private async void CheckVersions(object sender, EventArgs e)
+        {
+            checkStable.Enabled = false;
+            checkStatus.ForeColor = Muted;
+            checkStatus.Text = "Checking Google’s Windows Chrome Stable release…\nYou can continue setup while this runs.";
+            Version stable = null;
+            try { stable = await Task.Run(new Func<Version>(EngineInfo.LatestStable)); }
+            catch (Exception ex) { Debug.WriteLine(ex.Message); }
+            if (!IsDisposed && !Disposing) ShowComparison(stable);
+        }
+
         public PatcherForm()
         {
             SuspendLayout();
@@ -2442,6 +2593,27 @@ namespace ReArc
             AddLabel(header, "ReArc", 80, 31, Color.White).Font = new Font("Segoe UI", 18F, FontStyle.Bold);
             arcInfo = AddLabel(this, "Looking for Arc…", 282, 28, Color.FromArgb(151, 227, 201));
             arcInfo.Font = new Font("Segoe UI", 9.5F);
+
+            Panel safety = AddSection("Arc no longer gets security fixes");
+            AddLabel(safety, "Updating ReArc does not update Arc or its Chromium engine.", 3, 49, Alert).Font =
+                new Font("Segoe UI", 11F, FontStyle.Bold);
+            AddLabel(safety, "Even opening a web page can expose your data. Use a maintained browser\nfor everyday browsing, sign-ins and payments.", 3, 80, Muted);
+            engineName = AddLabel(safety, "", 3, 136, Ink);
+            engineName.Font = new Font("Segoe UI", 11F, FontStyle.Bold);
+            engineDate = AddLabel(safety, "", 3, 164, Muted);
+            tips.SetToolTip(engineDate, "ArcCore.dll modification date in UTC. This is not a security patch date.");
+            checkStable = MakeButton("Check versions", new Point(438, 139), new Size(166,42), false);
+            safety.Controls.Add(checkStable);
+            tips.SetToolTip(checkStable, "Ask Google for Chrome Stable on Windows. No Arc version or profile data is sent.");
+            checkStable.Click += CheckVersions;
+            checkStatus = AddLabel(safety, "", 3, 200, Muted);
+            checkStatus.Text = "Optional check via Google’s Chrome version history.\nThis compares version numbers only. It cannot verify Arc’s security.";
+            reminder = AddOption(safety, "Remind me when I open Arc", "Show a warning on shortcut launches. Searches and links skip it.", 270);
+            reminder.Checked = false;
+            acknowledge = AddOption(safety, "I understand the risk", "Required to continue. ReArc cannot protect me from browser flaws.", 348);
+            acknowledge.Checked = false;
+            tips.SetToolTip(reminder, "Change this preference by running setup again. Flow Launcher searches are never interrupted.");
+            acknowledge.CheckedChanged += delegate { if (step == 0) next.Enabled = acknowledge.Checked; };
 
             Panel data = AddSection("Choose your profile");
             profileHint = AddLabel(data, "", 4, 46, Muted);
@@ -2544,22 +2716,22 @@ namespace ReArc
             closeButton.Click += delegate(object sender, EventArgs e) { Close(); };
             Controls.Add(closeButton);
 
-            pages = new Panel[] { data, options, backups, AddSection("Review your setup") };
-            AddLabel(pages[3], "Use Back to change any choice before patching.", 4, 48, Muted);
-            string[] fields = { "Profile", "Start page", "Existing shortcuts", "Start menu", "Browser icon", "Flow Launcher", "Arc settings backup" };
+            pages = new Panel[] { safety, data, options, backups, AddSection("Review your setup") };
+            AddLabel(pages[4], "Arc will still run without security updates.", 4, 48, Alert);
+            string[] fields = { "Profile", "Start page", "Existing shortcuts", "Start menu", "Browser icon", "Flow Launcher", "Arc settings backup", "Launch reminder" };
             reviewValues = new Label[fields.Length];
             for (int i = 0; i < fields.Length; i++)
             {
-                int y = 86 + 37 * i;
-                AddLabel(pages[3], fields[i], 4, y, Muted);
-                Label value = AddLabel(pages[3], "", 200, y, Ink);
+                int y = 86 + 32 * i;
+                AddLabel(pages[4], fields[i], 4, y, Muted);
+                Label value = AddLabel(pages[4], "", 200, y, Ink);
                 value.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
                 value.AutoSize = false;
                 value.AutoEllipsis = true;
                 value.Size = new Size(400, 26);
                 reviewValues[i] = value;
             }
-            warning = AddLabel(pages[3], "", 4, 356, Color.FromArgb(255, 185, 199));
+            warning = AddLabel(pages[4], "", 4, 356, Color.FromArgb(255, 185, 199));
             warning.AutoSize = false;
             warning.Size = new Size(595, 60);
             warning.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
@@ -2601,7 +2773,7 @@ namespace ReArc
             FormClosing += PatcherFormClosing;
         }
 
-        private Button MakeButton(string text, Point location, Size size, bool primary)
+        internal static Button MakeButton(string text, Point location, Size size, bool primary)
         {
             Button button = new RoundedButton();
             button.Text = text;
@@ -2669,7 +2841,7 @@ namespace ReArc
             {
                 for (int i = 0; i < stepNames.Length; i++)
                 {
-                    int y = 108 + i * 52;
+                    int y = 93 + i * 48;
                     if (step == i)
                     {
                         using (GraphicsPath highlight = RoundedUI.Shape(new Rectangle(18, y, 204, 46), 14))
@@ -2686,7 +2858,7 @@ namespace ReArc
         private static void DrawOrbit(Graphics g)
         {
             GraphicsState state = g.Save();
-            g.TranslateTransform(118, 387);
+            g.TranslateTransform(118, 398); g.ScaleTransform(0.78F, 0.78F);
             g.RotateTransform(-18);
             using (Pen orbit = new Pen(Color.FromArgb(90, 142, 107, 226), 1F))
             using (LinearGradientBrush planet = new LinearGradientBrush(
@@ -2704,6 +2876,7 @@ namespace ReArc
 
         private void ShowStep(int target)
         {
+            if (target > 0 && !acknowledge.Checked) return;
             slide.Stop();
             int direction = Math.Sign(target - step);
             step = target;
@@ -2717,6 +2890,7 @@ namespace ReArc
             back.Visible = step > 0;
             bool review = step == pages.Length - 1;
             next.Visible = !review;
+            next.Enabled = acknowledge.Checked;
             next.Text = step == pages.Length - 2 ? "Review  →" : "Continue  →";
             patchButton.Visible = review;
             if (review)
@@ -2729,6 +2903,7 @@ namespace ReArc
                 reviewValues[4].Text = iconCheck.Checked ? "ReArc" : "Original Arc";
                 reviewValues[5].Text = flowCheck.Checked ? "Connect web searches" : "Leave unchanged";
                 reviewValues[6].Text = backupCheck.Checked ? "Save a snapshot" : "Skip";
+                reviewValues[7].Text = reminder.Checked ? "On for shortcut launches" : "Off";
                 tips.SetToolTip(reviewValues[1], urlBox.Text.Trim());
                 warning.Text = existingProfile && copyRadio.Checked
                     ? "Refreshing replaces the ReArc copy and its saved sign-ins. Go back to keep it."
@@ -2815,6 +2990,8 @@ namespace ReArc
             bool hasProfile = knownProfile && File.Exists(Path.Combine(installDirectory, currentProfile, "StorableAuthState.json"));
             ShowProfileChoices(hasProfile, arc != null && Directory.Exists(arc.DataDirectory));
             iconCheck.Checked = StateStore.UseReArcIcon(state);
+            reminder.Checked = StateStore.Get(state, "remindOnLaunch", "false") == "true";
+            SetEngine(EngineInfo.Read(arc));
             if (state.ContainsKey("startUrl") && !string.IsNullOrWhiteSpace(state["startUrl"]))
                 urlBox.Text = state["startUrl"];
 
@@ -2829,7 +3006,7 @@ namespace ReArc
         {
             progressBar.Visible = busy;
             back.Enabled = !busy;
-            next.Enabled = !busy;
+            next.Enabled = !busy && acknowledge.Checked;
             patchButton.Enabled = !busy && arc != null && arc.IsSupported;
             launchButton.Enabled = !busy && File.Exists(Paths.RuntimePath) && File.Exists(Paths.StatePath);
             undoButton.Enabled = !busy && File.Exists(Paths.ShortcutManifestPath);
@@ -2850,6 +3027,7 @@ namespace ReArc
 
         private void PatchButtonClick(object sender, EventArgs e)
         {
+            if (!acknowledge.Checked) { ShowStep(0); return; }
             if (worker != null && worker.IsBusy)
             {
                 return;
@@ -2875,6 +3053,7 @@ namespace ReArc
                 MessageBox.Show(this, "Enter an http:// or https:// start page, for example https://www.google.com/.",
                     "ReArc Patcher", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 ShowStep(0);
+                ShowStep(1);
                 urlBox.Focus();
                 return;
             }
@@ -2887,6 +3066,7 @@ namespace ReArc
             options.Backup = backupCheck.Checked;
             options.ConfigureFlowLauncher = flowCheck.Checked;
             options.UseReArcIcon = iconCheck.Checked;
+            options.RemindOnLaunch = reminder.Checked;
             options.ArcExe = arc.ExePath;
             options.ArcVersion = arc.Version;
             options.ArcDataDirectory = arc.DataDirectory;

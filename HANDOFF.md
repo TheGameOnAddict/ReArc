@@ -37,7 +37,7 @@ Keep `build.ps1` references in sync if you change UI code or add an icon. The pr
 
 ## Guided setup
 
-PatcherForm presents profile and start page selection, installation options and a final review. The existing profile is selected when available. Refreshing replaces the migrated copy, including any sign-ins acquired since migration. The required launch guards are always active. Optional Flow Launcher integration appears when settings are available.
+The first screen requires risk acknowledgment in the GUI only. Check versions queries Google on demand. The optional reminder skips HTTP(S) launches. PatcherForm then presents profile and start page selection, installation options and a final review. The existing profile is selected when available. Refreshing replaces the migrated copy, including any sign-ins acquired since migration. The required launch guards are always active. Optional Flow Launcher integration appears when settings are available.
 
 The build uses `src/ReArc.ico` for the transparent Windows icon and embeds `src/ReArcTile.png` for the sidebar. The Shortcuts step controls the browser icon. Repatching updates managed links while preserving the original Undo records. The runtime assigns a common Windows taskbar identity to its browser windows when enabled. This remains unverified against live Arc.
 
@@ -49,7 +49,7 @@ With the original icon selected, the link uses the installed package's `TaskSwit
 
 Do not rename state/config/command-line interfaces:
 
-- `%LOCALAPPDATA%\ReArc\state.ini` keys: `profile`, `startUrl`, `arcExe`, `arcVersion`, optional `useReArcIcon` (defaults to true)
+- `%LOCALAPPDATA%\ReArc\state.ini` keys: `profile`, `startUrl`, `arcExe`, `arcVersion`, optional `useReArcIcon` (defaults to true) and `remindOnLaunch` (defaults to false)
 - `%LOCALAPPDATA%\ReArc\config.ini`: `backupRoot`
 - `%LOCALAPPDATA%\ReArc\shortcut-changes.tsv` (base64 TSV used by Undo)
 - CLI switches: `--run`, `--apply`, `--undo`, `--mode=`, `--url=`, `--take-shortcuts`, `--start-menu`, `--backup`, `--flow-launcher`, `--debug-port=`

@@ -13,7 +13,7 @@ I believe ReArc is most useful as a **working reference for anyone building a su
 
 ReArc is an independent project that requires **Arc for Windows 1.137.1.2 (x64)** to be installed separately. It uses a separate local profile and cannot restore Arc Sync or Arc Max.
 
-**[Download ReArc for Windows](https://github.com/TheGameOnAddict/ReArc/releases/latest/download/ReArc-Patcher.exe)** · [Releases and checksums](https://github.com/TheGameOnAddict/ReArc/releases/latest) · [Build from source](#build-from-source)
+**[Download ReArc for Windows](https://github.com/TheGameOnAddict/ReArc/releases/latest/download/ReArc-Patcher.exe)** · [Releases and checksums](https://github.com/TheGameOnAddict/ReArc/releases/latest) · [Changelog](CHANGELOG.md) · [Build from source](#build-from-source)
 
 ## 🤖 A note on AI and transparency
 
@@ -27,14 +27,18 @@ I believe you deserve to know how the software you use was made, and the decisio
 
 ## Setup preview
 
-![Shortcuts step with the ReArc taskbar icon, Start menu entry and optional Flow Launcher integration](docs/screenshots/shortcuts.png)
+![Security step showing the installed engine, optional version check and required acknowledgment](docs/screenshots/security.png)
+
+**Check versions** optionally asks Google for the Windows Chrome Stable version. It sends no Arc version or profile data. The engine date is the file modification date. Neither the date nor a version match can establish that Arc is safe.
+
+**Remind me when I open Arc** is off by default. When enabled, the [launch reminder](docs/screenshots/reminder.png) appears on shortcut launches. HTTP and HTTPS links, including Flow Launcher searches, skip it.
 
 <details>
-<summary>Compare first setup and repatching, then preview backups and review</summary>
+<summary>Preview the remaining setup steps</summary>
 
-| First setup | Returning to ReArc |
+| First setup | Shortcuts |
 | --- | --- |
-| [![Import an Arc profile or start fresh](docs/screenshots/profile.png)](docs/screenshots/profile.png) | [![Keep the current ReArc profile or refresh from Arc](docs/screenshots/returning.png)](docs/screenshots/returning.png) |
+| [![Import an Arc profile or start fresh](docs/screenshots/profile.png)](docs/screenshots/profile.png) | [![Choose shortcuts and browser icon](docs/screenshots/shortcuts.png)](docs/screenshots/shortcuts.png) |
 | **Backups and recovery** | **Final review** |
 | [![Settings snapshots, save location and cleanup options](docs/screenshots/backups.png)](docs/screenshots/backups.png) | [![Summary of choices before applying changes](docs/screenshots/review.png)](docs/screenshots/review.png) |
 
@@ -45,7 +49,7 @@ These screenshots use sample data. Select an image to see it at full size.
 ## Get started
 
 1. Download **ReArc-Patcher.exe** and close all Arc windows. No administrator access is required.
-2. Open the patcher, choose a profile below, and enter your start page.
+2. Read the **Security** screen. If you accept the risk, turn on **I understand the risk**, choose a profile below, and enter your start page.
 3. Under **Shortcuts**, choose which links to redirect, whether to use the ReArc icon, and whether to connect Flow Launcher.
 4. Under **Backups**, review what will be saved. Check your choices on **Review**, then select **Patch my Arc**.
 5. Open Arc from a redirected shortcut or the new **Arc (ReArc)** Start menu entry. The original Windows app listing still opens stock Arc.
